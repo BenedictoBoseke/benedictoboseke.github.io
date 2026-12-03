@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pace — data sources and credits</title>
+    <meta name="description" content="Pace is a small Android running app. Tempo, BPM and genre data are provided by GetSongBPM.com.">
+    <meta name="theme-color" content="#040911">
+    <meta name="color-scheme" content="dark">
+    <link rel="canonical" href="https://benedictoboseke.github.io/getsongbpm/">
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+    <style>
+        :root {
+            --ink: #040911;
+            --paper: #f4f6fa;
+            --muted: #9aa4b2;
+            --line: rgba(244, 246, 250, .14);
+            --accent: #c8f13c;
+            --max: 46rem;
+            --gutter: 1.5rem;
+        }
+
+        * { box-sizing: border-box; }
+
+        body {
+            margin: 0;
+            min-height: 100vh;
+            background: var(--ink);
+            color: var(--paper);
+            font-family: Montserrat, system-ui, -apple-system, "Segoe UI", sans-serif;
+            line-height: 1.6;
+            -webkit-font-smoothing: antialiased;
+        }
+
+        main {
+            max-width: var(--max);
+            margin: 0 auto;
+            padding: 5rem var(--gutter) 6rem;
+        }
+
+        .eyebrow {
+            margin: 0 0 1.5rem;
+            font-size: .72rem;
+            font-weight: 600;
+            letter-spacing: .18em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        h1 {
+            margin: 0 0 1.25rem;
+            font-size: clamp(2rem, 6vw, 3rem);
+            line-height: 1.1;
+            font-weight: 700;
+            letter-spacing: -.02em;
+        }
+
+        h2 {
+            margin: 3rem 0 .75rem;
+            font-size: 1rem;
+            font-weight: 600;
+            letter-spacing: .12em;
+            text-transform: uppercase;
+            color: var(--muted);
+        }
+
+        p { margin: 0 0 1rem; color: #d5dbe4; }
+
+        a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 3px; }
+        a:hover { color: #e4ff8a; }
+
+        .card {
+            margin: 1.5rem 0 0;
+            padding: 1.5rem;
+            border: 1px solid var(--line);
+            border-radius: 18px;
+            background: rgba(244, 246, 250, .03);
+        }
+
+        .card p:last-child { margin-bottom: 0; }
+
+        .credit {
+            font-size: 1.05rem;
+            font-weight: 600;
+        }
+
+        footer {
+            margin-top: 4rem;
+            padding-top: 1.5rem;
+            border-top: 1px solid var(--line);
+            font-size: .85rem;
+            color: var(--muted);
+        }
+
+        footer a { color: var(--muted); }
+    </style>
+</head>
+
+<body>
+    <main>
+        <p class="eyebrow">Pace · Android running app</p>
+        <h1>Data sources and credits</h1>
+
+        <p>
+            <strong>Pace</strong> is a personal running app for Android: it tracks the run, shows live
+            pace beside the music that is playing, and learns how tempo maps to your own paces.
+        </p>
+
+        <h2>Tempo and genre data</h2>
+        <div class="card">
+            <p class="credit">
+                BPM, key and genre data provided by
+                <a href="https://getsongbpm.com/" target="_blank" rel="noopener">GetSongBPM.com</a>.
+            </p>
+            <p>
+                GetSongBPM is the source of the tempo values Pace uses to line your pace targets up
+                with the songs in your library. Their catalogue and API documentation live at
+                <a href="https://getsongbpm.com/" target="_blank" rel="noopener">getsongbpm.com</a>.
+            </p>
+        </div>
+
+        <h2>Other credits</h2>
+        <p>
+            Playback and track metadata come from Spotify when the two are connected. Maps are drawn
+            with Leaflet using OpenStreetMap data © OpenStreetMap contributors.
+        </p>
+
+        <h2>The app</h2>
+        <p>
+            Pace is distributed as a signed APK from
+            <a href="https://github.com/BenedictoBoseke/Pace/releases" target="_blank" rel="noopener">the Pace
+                releases page</a>.
+        </p>
+
+        <footer>
+            Maintained by <a href="https://benedictoboseke.github.io/">Benedicto Boseke</a>.
+        </footer>
+    </main>
+</body>
+
+</html>
