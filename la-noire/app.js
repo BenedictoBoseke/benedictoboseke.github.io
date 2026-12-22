@@ -18,6 +18,27 @@
     const TOAST_MS = 1800;             // how long toasts stay up
     const POPUP_PADDING = 16;          // min gap (px) kept between an open popup and the map edge
 
+    // Guide links shown in every popup. {q} = the search text built by guideQuery().
+    // Add, remove or reorder entries freely.
+    const GUIDE_SITES = [
+        { label: 'Google',  url: 'https://www.google.com/search?q={q}' },
+        { label: 'YouTube', url: 'https://www.youtube.com/results?search_query={q}' },
+        { label: 'Wiki',    url: 'https://lanoire.fandom.com/wiki/Special:Search?query={q}', wiki: true },
+    ];
+    // Extra words appended per category so searches land on the right kind of guide.
+    const GUIDE_SUFFIX = {
+        'Gold Film Reel': 'gold film reel location',
+        'Golden Record': 'golden record location',
+        'Landmark': 'landmark location',
+        'Newspaper': 'newspaper location',
+        'Novel': 'novel location',
+        'Police Badge': 'police badge location',
+        'Vehicle': 'hidden vehicle location',
+        'Story Case': 'case walkthrough',
+        'Street Crime': 'street crime walkthrough',
+        'Clue': 'clue location',
+    };
+
     const DATA = window.MAP_DATA;
     const ATLAS = window.ATLAS;
     const md = window.markdownit({ html: false, linkify: false, breaks: false });
@@ -249,6 +270,24 @@
         return wrap;
     }
 
+    // e.g. "L.A. Noire Gun Crazy gold film reel location"
+    function guideQuery(loc, { wiki = false } = {}) {
+        const cat = catById.get(loc.cat);
+        if (wiki) return loc.title;                       // wiki search works best on the bare name
+        return `L.A. Noire ${loc.title} ${GUIDE_SUFFIX[cat.title] || cat.title}`;
+    }
+
+    function guideLinks(loc) {
+        return el('div', { class: 'info__guides' },
+            el('span', { class: 'info__guides-label' }, 'Guide'),
+            GUIDE_SITES.map((s) => el('a', {
+                href: s.url.replace('{q}', encodeURIComponent(guideQuery(loc, s))),
+                target: '_blank',
+                rel: 'noopener noreferrer',
+                title: `Search ${s.label} for "${guideQuery(loc, s)}"`,
+            }, s.label)));
+    }
+
     function popupContent(loc) {
         const cat = catById.get(loc.cat);
         const check = el('input', { type: 'checkbox', checked: isFound(loc.id) });
@@ -260,6 +299,7 @@
             loc.desc ? renderMarkdown(loc.desc) : null,
             loc.media.length ? el('div', { class: 'info__media' },
                 loc.media.map((src) => el('img', { src, alt: loc.title, loading: 'lazy', onclick: () => lightbox(src) }))) : null,
+            guideLinks(loc),
             el('div', { class: 'info__footer' },
                 el('label', {}, check, 'Found'),
                 el('button', { type: 'button', onclick: () => copyLink(loc.id) }, 'Copy link'),

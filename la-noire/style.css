@@ -424,6 +424,30 @@ body.sidebar-closed .sidebar-toggle span { transform: rotate(180deg); }
 .info__footer > *:hover { background: rgba(255, 255, 255, .05); }
 .info__footer input { accent-color: var(--accent); width: 16px; height: 16px; margin: 0; }
 
+/* Guide search links (Google / YouTube / Wiki) */
+.info__guides {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-top: 10px;
+    font-size: 13px;
+}
+.info__guides-label {
+    color: var(--text-dim);
+    text-transform: uppercase;
+    margin-right: 2px;
+}
+.info__guides a {
+    padding: 3px 9px;
+    border: 1px solid var(--border);
+    border-radius: 2px;
+    color: var(--text) !important;
+    text-decoration: none;
+    transition: border-color .15s, color .15s;
+}
+.info__guides a:hover { border-color: var(--accent); color: var(--accent) !important; }
+
 /* Lightbox */
 .lightbox {
     position: fixed;
