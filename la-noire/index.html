@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+    <title>L.A. Noire Interactive Map — Los Angeles</title>
+    <meta name="description" content="L.A. Noire interactive map of Los Angeles: collectibles, cases, landmarks and progress tracking.">
+    <meta name="theme-color" content="#131313">
+    <meta name="color-scheme" content="dark">
+
+    <link rel="icon" type="image/png" sizes="32x32" href="../asset/favicon-32x32.png">
+
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <!-- Oswald / Roboto Condensed stand in for MapGenie's Typekit fonts
+         (alternate-gothic-atf / trade-gothic-next), which are domain-locked. -->
+    <link href="https://fonts.googleapis.com/css2?family=Oswald:wght@500;600&family=Roboto+Condensed:wght@400;700&display=swap" rel="stylesheet">
+
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+    <link rel="stylesheet" href="style.css">
+</head>
+
+<body>
+    <div id="map" class="map" aria-label="Map of Los Angeles"></div>
+
+    <!-- ===== Left sidebar: filters ===== -->
+    <aside class="sidebar" id="sidebar" aria-label="Map filters">
+        <header class="sidebar__head">
+            <h1 class="sidebar__title">L.A. Noire Interactive Map</h1>
+            <div class="sidebar__links">
+                <a class="brand-btn" href="https://mapgenie.io/la-noire/maps/los-angeles" target="_blank" rel="noopener noreferrer" title="Original map on mapgenie.io"><b>MAP</b>&nbsp;GENIE</a>
+                <a class="icon-btn" href="../" title="Back to benedictoboseke.github.io" aria-label="Home">
+                    <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M12 3 2 12h3v8h5v-5h4v5h5v-8h3z"/></svg>
+                </a>
+            </div>
+        </header>
+
+        <div class="sidebar__toggles">
+            <button type="button" id="show-all">Show all</button>
+            <button type="button" id="hide-all">Hide all</button>
+        </div>
+
+        <form class="search" id="search-form" role="search">
+            <input type="search" id="search-input" placeholder="Search..." autocomplete="off" aria-label="Search locations">
+            <button type="submit" id="search-submit">Search</button>
+        </form>
+        <ul class="search-results" id="search-results" hidden></ul>
+
+        <div class="categories" id="categories"></div>
+
+        <footer class="sidebar__foot">
+            Map data &amp; icons from <a href="https://mapgenie.io/la-noire/maps/los-angeles" target="_blank" rel="noopener noreferrer">MapGenie</a>.
+            Fan-made clone for personal use.
+        </footer>
+    </aside>
+
+    <button type="button" class="sidebar-toggle" id="sidebar-toggle" aria-controls="sidebar" aria-expanded="true" title="Toggle sidebar">
+        <span aria-hidden="true">‹</span>
+    </button>
+
+    <!-- ===== Right panel: progress tracker ===== -->
+    <section class="progress-panel" id="progress-panel" aria-label="Progress">
+        <button type="button" class="progress-panel__head" id="progress-toggle" aria-expanded="true">
+            <span class="progress-panel__title">Progress</span>
+            <span class="progress-panel__total" id="total-count">0 / 0</span>
+        </button>
+        <div class="progress-panel__body" id="progress-body">
+            <div class="bar"><div class="bar__fill" id="total-bar"></div></div>
+
+            <label class="switch">
+                <input type="checkbox" id="hide-found">
+                <span>Hide found locations</span>
+            </label>
+
+            <ul class="tracker" id="tracker"></ul>
+
+            <div class="progress-panel__actions">
+                <button type="button" id="export-btn" title="Download progress as JSON">Export</button>
+                <label class="file-btn" title="Load a JSON export (this site's or MapGenie's)">
+                    Import<input type="file" id="import-input" accept="application/json,.json" hidden>
+                </label>
+                <button type="button" id="reset-btn" class="danger" title="Clear all found markers">Reset</button>
+            </div>
+        </div>
+    </section>
+
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+    <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/markdown-it@14.1.0/dist/markdown-it.min.js"></script>
+    <script src="data/atlas.js"></script>
+    <script src="data/map-data.js"></script>
+    <script src="data/progress-seed.js"></script>
+    <script src="app.js"></script>
+</body>
+
+</html>
