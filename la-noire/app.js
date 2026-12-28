@@ -21,7 +21,8 @@ const SHEET = { peek: 132, half: 0.52, top: 120 };  // phone sheet: lowest heigh
 const PHONE = matchMedia('(max-width: 719px)');
 const CALM = matchMedia('(prefers-reduced-motion: reduce)');
 const TOUCH = matchMedia('(pointer: coarse)').matches;      // phones and tablets: lighter effects, see BEND_ON_TOUCH and MAX_SHARPNESS
-const BEND_ON_TOUCH = false;      // true = phones bend the map at the glass edges too (Android only). Looks richer, costs smoothness
+const BEND_ON_TOUCH = false;      // only for the older CSS glass on phones (GLASS_IN_MAP = false): bend the edges there too. Costs smoothness
+const GLASS_IN_MAP = true;        // phones and tablets: draw the glass on the graphics chip. false = the older CSS glass. Add ?glass=old to the address to compare
 const MAX_SHARPNESS = 2;          // phones: pixels drawn per point. 3 = sharper map on newer phones, but over twice the work
 
 const GUIDE_SITES = [
@@ -366,6 +367,7 @@ map.on('style.load', async () => {
         'icon-image': ['case', ['has', 'point_count'], ['concat', 'group:', ['get', 'left'], ':', ['case', ['==', ['get', 'lo'], ['get', 'hi']], ['get', 'lo'], 0]], ['concat', ['case', ['get', 'found'], 'done:', 'todo:'], ['get', 'cat']]],
         'symbol-sort-key': ['case', ['boolean', ['get', 'found'], false], 0, 1] } });
     map.addLayer({ id: 'sel', type: 'symbol', source: 'sel', layout: { ...layout, 'icon-image': ['concat', 'sel:', ['get', 'cat']] } });
+    if (WANT_GL) map.addLayer(glassLayer);                  // last, so it sees the finished map with its pins
     map.on('click', 'pins', async (e) => {
         const p = e.features[0].properties, at = e.features[0].geometry.coordinates;
         if (p.cluster_id == null) return openDetail(p.id, { fromMap: true });
@@ -661,6 +663,180 @@ if (CAN_BEND) for (const layer of [panelGlass, menuGlass]) {
     }).observe(layer);
 }
 
+// ---------- Phone glass ----------
+// On touch screens the glass is drawn by the graphics chip inside the map's own canvas: one pass for the map, a small
+// blurred copy of it, then one rectangle per piece of glass. The springs and light below are shared with desktop,
+// only the drawing differs. If anything here fails, the CSS glass simply stays.
+const address = new URLSearchParams(location.search);
+const WANT_GL = TOUCH && GLASS_IN_MAP && address.get('glass') !== 'old' && !matchMedia('(prefers-reduced-transparency: reduce)').matches;
+const GL = { on: false, gl: null, w: 0, h: 0, fresh: false };
+const EDGE_W = 320, EDGE_ROWS = 12;                         // room for the edge light values: one row per piece
+const VERT_FULL = `#version 300 es
+out vec2 uv; void main() { uv = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(uv * 2. - 1., 0., 1.); }`;
+const FRAG_SHRINK = `#version 300 es
+precision mediump float; in vec2 uv; out vec4 o; uniform sampler2D pic; uniform vec2 off;
+void main() { o = .25 * (texture(pic, uv + off) + texture(pic, uv - off) + texture(pic, uv + vec2(off.x, -off.y)) + texture(pic, uv + vec2(-off.x, off.y))); }`;
+const FRAG_BLUR = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D pic; uniform vec2 dir; uniform float sigma;
+void main() { vec4 sum = vec4(0.); float all = 0.; for (int i = -8; i <= 8; i++) { float f = float(i), w = exp(-f * f / (2. * sigma * sigma)); sum += texture(pic, uv + dir * f) * w; all += w; } o = sum / all; }`;
+const FADE = 'float fade(float y) { return 1. - .4 * clamp(1. - y / 110., 0., 1.); }';      // dark top edge, same as .map-fade in the CSS
+const FRAG_SHOW = `#version 300 es
+precision highp float; in vec2 uv; out vec4 o; uniform sampler2D pic; uniform float high; ${FADE}
+void main() { o = vec4(texture(pic, uv).rgb * fade((1. - uv.y) * high), 1.); }`;
+const VERT_GLASS = `#version 300 es
+uniform vec2 view; uniform vec4 box, move; uniform float pad; out vec2 at;
+void main() { vec2 c = vec2(gl_VertexID & 1, gl_VertexID >> 1) * 2. - 1.; at = box.xy + move.xy + c * (box.zw * move.zw + pad); gl_Position = vec4(at.x / view.x * 2. - 1., 1. - at.y / view.y * 2., 0., 1.); }`;
+const FRAG_GLASS = `#version 300 es
+precision highp float; precision highp sampler2D;
+in vec2 at; out vec4 o;
+uniform sampler2D back, edges;
+uniform vec2 view, slope, face0; uniform vec4 box, move, tint, shade, bendy, lens, light1, turn1, light2, turn2; uniform vec3 colA, colB, power; uniform vec2 rims;
+uniform float ratio, radius, inset, warm; uniform int kind, row, count;      // kind: 0 glass, 1 selection lens
+${FADE}
+vec4 pile;
+void over(vec3 c, float a) { pile = vec4(c * a, a) + pile * (1. - a); }
+float outside(vec2 q, vec2 h) { vec2 k = abs(q) - h + radius; return length(max(k, 0.)) + min(max(k.x, k.y), 0.) - radius; }
+vec2 facing(vec2 q, vec2 h) { vec2 k = abs(q) - h + radius, s = vec2(q.x < 0. ? -1. : 1., q.y < 0. ? -1. : 1.); if (k.x > 0. && k.y > 0.) return normalize(k) * s; return k.x > k.y ? vec2(s.x, 0.) : vec2(0., s.y); }
+vec3 toned(float p, float share) { return mix(vec3(1.), mix(colA, colB, p), power.x * share); }
+float falloff(float d, float reach) { float e = clamp(1. - d / reach, 0., 1.), z = d / (reach * .2); return e * e * (3. - 2. * e) / (1. + z * z); }
+vec3 behind(vec2 p) { return texture(back, vec2(p.x / view.x, 1. - p.y / view.y)).rgb; }
+float along(vec2 q, vec2 h) {                               // how far round the half outline, 0 = left middle, 1 = right middle
+    float y = abs(q.y), side = h.y - radius, turn = 1.5707963 * radius, full = 2. * (side + turn) + 2. * (h.x - radius); vec2 k = vec2(abs(q.x) - h.x + radius, y - side); float s;
+    if (k.x > 0. && k.y > 0.) s = side + radius * atan(k.y, k.x); else if (k.x > k.y) s = y; else return (side + turn + q.x + h.x - radius) / full;
+    return q.x < 0. ? s / full : 1. - s / full;
+}
+float edgeLight(vec2 q, vec2 h) {
+    float f = clamp(along(q, h), 0., 1.) * float(count - 1); int i = int(f), j = min(i + 1, count - 1);
+    if (q.y > 0.) { i = 2 * count - 1 - i; j = 2 * count - 1 - j; }
+    return mix(texelFetch(edges, ivec2(i, row), 0).r, texelFetch(edges, ivec2(j, row), 0).r, fract(f));
+}
+void glow(vec4 l, vec4 t, vec2 h) {
+    if (l.w < .004) return;
+    vec2 v = at - l.xy; v = vec2(dot(v, t.xy) / t.z, dot(v, vec2(-t.y, t.x)) / t.w);
+    vec2 p = (l.xy - box.xy) / h * .5 + .5; over(toned(clamp((p.x + p.y) * .5, 0., 1.), power.z), l.w * falloff(length(v), l.z));
+}
+void main() {
+    vec2 h = box.zw, q = (at - box.xy - move.xy) / move.zw;
+    float d = outside(q, h), cover = clamp(.5 - d * ratio, 0., 1.);
+    float dark = shade.z * (1. - smoothstep(-shade.y, shade.y, outside(q - vec2(0., shade.x), h))) * (1. - cover);
+    if (cover <= 0.) { o = vec4(0., 0., 0., dark); return; }
+    vec2 n = facing(q, h);
+    if (kind == 0) {
+        float t = clamp(1. + d / bendy.x, 0., 1.), m = (1. - sqrt(1. - .92 * t * t)) / .717 * .5;      // round-edge curve
+        vec3 c;
+        if (bendy.z > 0. && m > .001) c = vec3(behind(at - n * m * (bendy.y + bendy.z)).r, behind(at - n * m * bendy.y).g, behind(at - n * m * (bendy.y - bendy.z)).b);
+        else c = behind(at - n * m * bendy.y);
+        c *= fade(at.y); float grey = dot(c, vec3(.213, .715, .072));
+        pile = vec4(clamp(mix(vec3(grey), c, 1.35), 0., 1.), 1.);
+        over(tint.rgb, tint.a);
+        float g = clamp(dot(q, slope) / (2. * dot(h, abs(slope))) + .5, 0., 1.); over(mix(colA, colB, g), warm);
+    } else { pile = vec4(0.); over(colA, lens.x); over(vec3(1.), lens.y); }
+    over(vec3(1.), inset * smoothstep(-10., 0., d));
+    glow(light1, turn1, h); glow(light2, turn2, h);
+    if (d > -20.) {                                         // the lit edge: a soft bloom, then the crisp line
+        float hot = power.y > .004 ? edgeLight(q, h) * rims.x : 0., side = .5 * dot(n, face0) + .5 * dot(q / h, face0) / 1.3;
+        float still = .07 + rims.y * pow(clamp(side, 0., 1.), 1.6) + rims.y * .45 * pow(clamp(-side, 0., 1.), 2.), mid = (q.x / h.x + q.y / h.y) * .25 + .5;
+        if (hot > .002) over(toned(.3, lens.w), hot * .6 * .31 * exp(-(d + 1.75) * (d + 1.75) / 40.));
+        over(toned(mid, lens.w * (1. - .45 * hot)), clamp(still + hot * (1. - still), 0., 1.) * clamp((.65 - abs(d + .65)) * ratio + .5, 0., 1.));
+    }
+    o = pile * cover + vec4(0., 0., 0., dark);
+}`;
+function glProgram(gl, vert, frag) {
+    const p = gl.createProgram();
+    for (const [type, code] of [[gl.VERTEX_SHADER, vert], [gl.FRAGMENT_SHADER, frag]]) { const s = gl.createShader(type); gl.shaderSource(s, code); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS) && !gl.isContextLost()) throw new Error(gl.getShaderInfoLog(s)); gl.attachShader(p, s); }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    const u = {}; for (let i = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS) - 1; i >= 0; i--) { const { name } = gl.getActiveUniform(p, i); u[name] = gl.getUniformLocation(p, name); }
+    return { p, u };
+}
+function glPicture(gl, w, h, format = gl.RGBA8, filter = gl.LINEAR) {
+    const tex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, tex); gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, filter], [gl.TEXTURE_MAG_FILTER, filter], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    const fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return { tex, fbo, w, h };
+}
+function setGL(on) {                                        // swaps between this glass and the CSS one
+    GL.on = on; document.documentElement.classList.toggle('is-gl', on);
+    for (const g of shines) if (g.inMap) g.w = 0;           // sizes get worked out again, for the other kind of drawing
+    stir();
+}
+function readLook() {                                       // the colours and strengths set in the CSS
+    const css = getComputedStyle(document.documentElement), pen = document.createElement('canvas').getContext('2d');
+    const color = (name) => { pen.clearRect(0, 0, 1, 1); pen.fillStyle = css.getPropertyValue(name).trim(); const v = pen.fillStyle; return v[0] === '#' ? [...rgb(v).map((n) => n / 255), 1] : v.match(/[\d.]+/g).map((n, i) => (i < 3 ? n / 255 : +n)); };
+    const part = (name) => parseFloat(css.getPropertyValue(name)) / 100;
+    return { pill: color('--glass-tint'), on: color('--glass-on'), panel: color('--panel-tint'), pillColor: part('--pill-color'), panelColor: part('--panel-color'), lensColor: part('--lens-color') };
+}
+function startGL(gl) {
+    try {
+        if (!(gl instanceof WebGL2RenderingContext)) throw new Error('needs WebGL 2');
+        Object.assign(GL, { gl, w: 0, h: 0, fresh: false, look: readLook(), empty: gl.createVertexArray(), values: new Uint8Array(EDGE_W * EDGE_ROWS), edges: glPicture(gl, EDGE_W, EDGE_ROWS, gl.R8, gl.NEAREST),
+            shrink: glProgram(gl, VERT_FULL, FRAG_SHRINK), blur: glProgram(gl, VERT_FULL, FRAG_BLUR), show: glProgram(gl, VERT_FULL, FRAG_SHOW), glass: glProgram(gl, VERT_GLASS, FRAG_GLASS) });
+        return true;
+    } catch (e) { GL.failed = true; console.warn('Phone glass is off, using the CSS glass:', e.message); return false; }
+}
+function plainGL(gl) { for (const k of [gl.DEPTH_TEST, gl.STENCIL_TEST, gl.CULL_FACE, gl.SCISSOR_TEST, gl.BLEND]) gl.disable(k); gl.colorMask(true, true, true, true); gl.bindVertexArray(GL.empty); }
+function catchMap(gl) {                                     // keep a copy of the finished map, and make the blurred ones
+    const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight, small = (n) => [Math.max(1, Math.round(w / n)), Math.max(1, Math.round(h / n))];
+    if (w !== GL.w || h !== GL.h) {
+        for (const k of ['full', 'soft', 'frost', 'spare']) if (GL[k]) { gl.deleteTexture(GL[k].tex); gl.deleteFramebuffer(GL[k].fbo); }
+        Object.assign(GL, { w, h, full: glPicture(gl, w, h), soft: glPicture(gl, ...small(4)), frost: glPicture(gl, ...small(8)), spare: glPicture(gl, ...small(8)) });
+    }
+    gl.activeTexture(gl.TEXTURE0); gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.bindTexture(gl.TEXTURE_2D, GL.full.tex); gl.copyTexSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+    const pass = (prog, from, to, set) => { gl.bindFramebuffer(gl.FRAMEBUFFER, to.fbo); gl.viewport(0, 0, to.w, to.h); gl.useProgram(prog.p); gl.bindTexture(gl.TEXTURE_2D, from.tex); gl.uniform1i(prog.u.pic, 0); set(prog.u); gl.drawArrays(gl.TRIANGLES, 0, 3); };
+    pass(GL.shrink, GL.full, GL.soft, (u) => gl.uniform2f(u.off, 1 / w, 1 / h));
+    pass(GL.shrink, GL.soft, GL.frost, (u) => gl.uniform2f(u.off, 1 / GL.soft.w, 1 / GL.soft.h));
+    const sigma = Math.max(.6, GLASS.panelBlur * w / innerWidth / 8);
+    pass(GL.blur, GL.frost, GL.spare, (u) => { gl.uniform2f(u.dir, 1 / GL.frost.w, 0); gl.uniform1f(u.sigma, sigma); });
+    pass(GL.blur, GL.spare, GL.frost, (u) => { gl.uniform2f(u.dir, 0, 1 / GL.frost.h); gl.uniform1f(u.sigma, sigma); });
+    GL.fresh = true;
+}
+function drawScene(gl) {                                    // the kept map, then every piece of glass on top
+    const { w, h, look } = GL, vw = map.getContainer().clientWidth, vh = map.getContainer().clientHeight, ratio = w / vw;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, w, h); gl.disable(gl.BLEND); gl.invalidateFramebuffer(gl.FRAMEBUFFER, [gl.COLOR]);
+    gl.activeTexture(gl.TEXTURE0); gl.useProgram(GL.show.p); gl.bindTexture(gl.TEXTURE_2D, GL.full.tex); gl.uniform1i(GL.show.u.pic, 0); gl.uniform1f(GL.show.u.high, vh); gl.drawArrays(gl.TRIANGLES, 0, 3);
+    const list = shines.filter((g) => g.inMap && g.w > 2 && g.shown !== false && (g.lens || g.rect().w > 2));
+    list.forEach((g, r) => { if (g.hot > .004) for (let i = 0; i < g.edge.length; i++) GL.values[r * EDGE_W + i] = clamp01(g.edge[i]) * 255; });
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, GL.edges.tex);
+    if (list.some((g) => g.hot > .004)) { gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, EDGE_W, EDGE_ROWS, gl.RED, gl.UNSIGNED_BYTE, GL.values); }
+    gl.activeTexture(gl.TEXTURE0); gl.enable(gl.BLEND); gl.blendEquation(gl.FUNC_ADD); gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    const { p, u } = GL.glass, unit = (c) => c.map((v) => v / 255); gl.useProgram(p);
+    gl.uniform1i(u.back, 0); gl.uniform1i(u.edges, 1); gl.uniform2f(u.view, vw, vh); gl.uniform1f(u.ratio, ratio); gl.uniform3fv(u.colA, unit(tone.a)); gl.uniform3fv(u.colB, unit(tone.b));
+    gl.uniform2f(u.rims, GLASS.rimLight, HOVERS.matches ? GLASS.rimRest : Math.max(GLASS.rimRest, .75));
+    const bar = shines.find((g) => g.host === seg), up = CALM.matches ? 0 : lens.lift;
+    list.forEach((g, r) => {
+        const b = g.lens ? { l: bar.box.l + lens.x, t: bar.box.t + 4, w: lens.w, h: bar.box.h - 8 } : g.rect(), panel = g.corner < Infinity;
+        let cx = b.l + b.w / 2, cy = b.t + b.h / 2, [mx, my, sx, sy] = g.host ? g.pose : [0, 0, 1, 1];
+        if (g.lens) { const [fx, fy, bx, by] = bar.pose, mid = bar.box.l + bar.box.w / 2; mx = fx + (cx - mid) * (bx - 1); my = fy; sx = bx * lens.sx; sy = by * lens.sy; }
+        gl.bindTexture(gl.TEXTURE_2D, panel ? GL.frost.tex : GL.soft.tex);
+        gl.uniform1i(u.kind, g.lens ? 1 : 0); gl.uniform1i(u.row, r); gl.uniform1i(u.count, g.n);
+        gl.uniform4f(u.box, cx, cy, b.w / 2, b.h / 2); gl.uniform4f(u.move, mx, my, sx, sy); gl.uniform1f(u.radius, Math.min(b.h / 2, g.corner)); gl.uniform1f(u.pad, panel ? 62 : 32);
+        if (panel) gl.uniform4f(u.shade, 14, 44, .5, 0); else if (g.lens) gl.uniform4f(u.shade, 8 * up, Math.max(.01, 18 * up), .35 * Math.min(1, up * 3), 0); else gl.uniform4f(u.shade, 6, 22, .38, 0);
+        const on = g.on || 0, tint = panel ? look.panel : look.pill.map((v, i) => v + (look.on[i] - v) * on);
+        gl.uniform4fv(u.tint, tint); gl.uniform1f(u.warm, tone.k * (panel ? look.panelColor : look.pillColor * (1 - on)));
+        gl.uniform2f(u.slope, ...(panel ? [.342, .94] : [.866, .5]));      // 160 and 120 degrees, as in the CSS
+        gl.uniform4f(u.bendy, panel ? GLASS.panelRim : GLASS.rim, panel ? GLASS.panelBend : GLASS.bend, panel ? 0 : GLASS.fringe, 0);
+        gl.uniform4f(u.lens, tone.k * look.lensColor * (1 - .7 * up), .2 - .15 * Math.max(up, tone.k), 0, GLASS.rimColor); gl.uniform1f(u.inset, g.lens ? .08 + .2 * up : panel ? 0 : .07);
+        gl.uniform3f(u.power, tone.k, g.hot, GLASS.fillColor); gl.uniform2f(u.face0, Math.cos(g.angle), Math.sin(g.angle));
+        const spread = g.reach * (1 + .9 * torch.press), k = g.glow && g.near ? torch.lit * g.fill * (1 + .3 * torch.press) : 0;
+        for (const [i, o, size, share] of [[1, torch.a, .8, .62], [2, torch.b, 1.15, .45]]) {
+            const fast = CALM.matches ? 0 : Math.min(1, Math.hypot(o.vx, o.vy) / 1800) * .7, a = Math.atan2(o.vy, o.vx);
+            gl.uniform4f(u[`light${i}`], o.x, o.y, spread * size, k * share); gl.uniform4f(u[`turn${i}`], Math.cos(a), Math.sin(a), 1 + fast, 1 / (1 + fast * .5));
+        }
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    });
+}
+function repaintGL() {                                      // the glass moved but the map didn't: no need to draw the map again
+    const { gl } = GL;
+    if (!GL.fresh || gl.isContextLost() || GL.w !== gl.drawingBufferWidth || GL.h !== gl.drawingBufferHeight) return;
+    map.painter.setCustomLayerDefaults(); plainGL(gl); drawScene(gl); map.painter.context.setDirty(); map.painter.setBaseState();
+}
+const glassLayer = { id: 'glass', type: 'custom', render(gl) {
+    if (GL.failed || GL.gl !== gl && !startGL(gl)) return;
+    plainGL(gl); catchMap(gl); if (!GL.on) setGL(true); drawScene(gl);
+} };
+// Android drops the canvas of a tab left in the background: use the CSS glass until the map is back
+map.getCanvas().addEventListener('webglcontextlost', () => { if (GL.gl) { Object.assign(GL, { gl: null, fresh: false, full: null, soft: null, frost: null, spare: null }); setGL(false); } });
+
 // ---------- Liquid light ----------
 // One light chases the cursor on a spring. Every glass piece keeps a ring of brightness values around its
 // edge: light pours into the ring near the cursor, spreads along it, and drains away slowly. The glass
@@ -717,13 +893,14 @@ function outline(g, w, h) {
     }
     g.pts = [...top, ...top.map(([x, y, nx, ny]) => [x, h - y, nx, -ny]).reverse()];
     g.step = len / (g.n - 1); g.w = w; g.h = h; g.q = q; g.dirty = true;
+    if (GL.on && g.inMap) { g.canvas.width = g.canvas.height = 0; return; }      // not drawn here, so free the memory
     const dpr = Math.min(devicePixelRatio || 1, MAX_SHARPNESS);
     g.canvas.width = Math.round(w * dpr); g.canvas.height = Math.round(h * dpr);
     g.sx = g.canvas.width / w; g.sy = g.canvas.height / h;
 }
 const shines = glassy.map((host) => {
     const g = makeShine(host.querySelector('.glass'), { samples: host.id === 'seg' ? 100 : 40, glow: true, rect: () => g.box });
-    g.host = host; g.box = { l: 0, t: 0, w: 0, h: 0 };
+    g.host = host; g.box = { l: 0, t: 0, w: 0, h: 0 }; g.inMap = true; g.pose = [0, 0, 1, 1];
     return g;
 });
 // Positions are measured without the lean, so the glass can't chase its own movement
@@ -732,7 +909,7 @@ function measure() {
         if (!g.host) { if (g.corner < Infinity) { g.box = null; g.dirty = true; } continue; }      // panels: read again when next needed
         const up = g.host.offsetParent?.getBoundingClientRect();
         g.box = { l: g.host.offsetLeft + (up?.left || 0), t: g.host.offsetTop + (up?.top || 0), w: g.host.offsetWidth, h: g.host.offsetHeight };
-        g.dirty = true;
+        g.shown = !g.host.checkVisibility || g.host.checkVisibility({ visibilityProperty: true }); g.dirty = true;
     }
     stir();
 }
@@ -742,6 +919,8 @@ for (const [host, layer] of [[panelEl, panelGlass], [menuEl, menuGlass]]) {
         if (!g.box) { const b = host.getBoundingClientRect(); g.box = { l: b.left, t: b.top, w: layer.offsetWidth, h: layer.offsetHeight }; }      // kept until it moves
         return g.box;
     } });
+    g.inMap = host === panelEl;                             // the menu opens over the list, so it keeps the CSS glass
+    if (g.inMap) for (const t of ['transitionrun', 'transitionend', 'transitioncancel']) host.addEventListener(t, (e) => { if (e.target === host) { g.sliding = t === 'transitionrun'; stir(); } });
     for (const t of ['transitionend', 'animationend']) host.addEventListener(t, (e) => { if (e.target === host) { g.box = null; stir(); } });
     shines.push(g);
 }
@@ -794,7 +973,7 @@ function flowGlass(g, dt) {
         const moving = Math.abs(tx - g.fx) + Math.abs(ty - g.fy) > .02 || Math.abs(g.vfx) + Math.abs(g.vfy) > .3;
         if (!moving) { g.fx = tx; g.fy = ty; g.vfx = g.vfy = 0; } else busy = true;
         const swell = calm || gap > 0 ? 0 : torch.press * 3, odd = .6 * (Math.abs(g.fx) - Math.abs(g.fy));       // px: bigger when pressed; longer one way, thinner the other
-        g.host.style.transform = Math.abs(g.fx) + Math.abs(g.fy) + Math.abs(swell) < .02 ? '' : `translate(${g.fx.toFixed(2)}px, ${g.fy.toFixed(2)}px) scale(${(1 + (swell + odd) / g.w).toFixed(4)}, ${(1 + (swell - odd) / g.h).toFixed(4)})`;
+        g.pose = [g.fx, g.fy, 1 + (swell + odd) / g.w, 1 + (swell - odd) / g.h];
     }
     g.near = near;
     return busy;
@@ -858,9 +1037,20 @@ function drawGlass(g) {
         });
     }
 }
+function placeHosts() {                                     // once per frame, and only the ones that moved
+    for (const g of shines) if (g.host) {
+        const [x, y, sx, sy] = g.pose, css = Math.abs(x) + Math.abs(y) + Math.abs(sx - 1) * g.w < .02 ? '' : `translate(${x.toFixed(2)}px, ${y.toFixed(2)}px) scale(${sx.toFixed(4)}, ${sy.toFixed(4)})`;
+        if (g.css !== css) { g.css = css; g.host.style.transform = css; }
+    }
+}
 function flowLight(now) {
-    const time = Math.min((now - torch.last) / 1000, .034) || .016, steps = 3, dt = time / steps; torch.last = now;
+    const time = Math.min((now - torch.last) / 1000, .034) || .016, steps = Math.max(1, Math.ceil(time / .006)), dt = time / steps; torch.last = now;      // 6 ms per step keeps the springs steady at any screen speed
     const busy = new Set(), fadingTone = fadeTone(time);
+    for (const g of shines) {
+        if (g.sliding) { g.box = null; busy.add(g); }
+        if (!g.host?.classList.contains('gpill')) continue;
+        const to = +(g.host.getAttribute('aria-pressed') === 'true'), was = g.on ?? to; g.on = Math.abs(to - was) < .01 ? to : was + (to - was) * Math.min(1, time * 14); if (g.on !== to) busy.add(g);
+    }
     if (fadingTone) shines.forEach((g) => { g.dirty = true; });
     for (let i = 0; i < steps; i++) {
         torch.lit += ((torch.on ? 1 : 0) - torch.lit) * Math.min(1, dt * (torch.on ? 12 : 5));
@@ -871,7 +1061,9 @@ function flowLight(now) {
     }
     const late = Math.abs(torch.x - torch.b.x) + Math.abs(torch.y - torch.b.y) > .3 || Math.hypot(torch.b.vx, torch.b.vy) > 3;
     const fading = Math.abs((torch.on ? 1 : 0) - torch.lit) > .004 || Math.abs((torch.down ? 1 : 0) - torch.press) > .004 || Math.abs(torch.vpress) > .02;
-    for (const g of shines) if (busy.has(g) || g.dirty || g.near && (late || fading) || g.wasNear !== g.near) { drawGlass(g); g.dirty = false; g.wasNear = g.near; }
+    placeHosts();
+    if (GL.on) repaintGL();
+    for (const g of shines) if (!(GL.on && g.inMap) && (busy.has(g) || g.dirty || g.near && (late || fading) || g.wasNear !== g.near)) { drawGlass(g); g.dirty = false; g.wasNear = g.near; }
     torch.raf = busy.size || late || fading || fadingTone ? requestAnimationFrame(flowLight) : 0;       // sleeps when everything is still
 }
 function stir() { if (!torch.raf) { torch.last = performance.now(); torch.raf = requestAnimationFrame(flowLight); } }
@@ -894,17 +1086,19 @@ map.on('moveend', () => {                                   // touch screens: th
 
 // The selection lens: a spring slides it, speed stretches it, movement lifts it into clear glass
 const seg = $('#seg'), lensEl = $('#lens'), lensFill = $('#lens-fill');
-const lens = { x: 0, w: 0, vx: 0, vw: 0, lift: 0, tx: 0, tw: 0, ready: false, held: false, raf: 0, last: 0, h: 0 };
+const lens = { x: 0, w: 0, vx: 0, vw: 0, lift: 0, tx: 0, tw: 0, ready: false, held: false, raf: 0, last: 0, h: 0, sx: 1, sy: 1 };
 {   // the lens catches the same light on its own edge
     const bar = shines.find((g) => g.host === seg);
     shines.push(makeShine(lensEl, { samples: 40, glow: false, rect: () => ({ l: bar.box.l + bar.fx + lens.x, t: bar.box.t + bar.fy + 4, w: lens.w, h: bar.box.h - 8 }) }));
+    Object.assign(shines.at(-1), { inMap: true, lens: true });
 }
 const lensGlass = CAN_BEND ? bender('glass-lens', { rim: GLASS.lensRim, bend: GLASS.lensBend, fringe: GLASS.lensFringe, blur: 0, gentle: true }) : null;
 if (lensGlass) lensEl.style.backdropFilter = 'url(#glass-lens)';
 function drawLens() {
     const pull = CALM.matches ? 0 : Math.min(Math.abs(lens.vx) / 5000, 1) * GLASS.stretch, up = CALM.matches ? 0 : lens.lift;
-    const at = `translateX(${lens.x}px) scale(${1 + pull + up * GLASS.lift * .5}, ${1 - pull * .5 + up * GLASS.lift})`;
-    for (const { style } of [lensEl, lensFill]) { style.width = `${lens.w}px`; style.transform = at; style.setProperty('--lift', up.toFixed(3)); }
+    lens.sx = 1 + pull + up * GLASS.lift * .5; lens.sy = 1 - pull * .5 + up * GLASS.lift;
+    const at = `translateX(${lens.x}px) scale(${lens.sx}, ${lens.sy})`;
+    if (!GL.on) for (const { style } of [lensEl, lensFill]) { style.width = `${lens.w}px`; style.transform = at; style.setProperty('--lift', up.toFixed(3)); }
     seg.classList.toggle('is-loose', lens.held || lens.lift > .35);      // the label turns black once the lens has nearly landed
     stir();
     lensGlass?.size(lens.w, lens.h);
@@ -1123,7 +1317,7 @@ $('#reopen').onclick = () => setClosed(false);
 let snap = 'half';
 const sheetPx = (s) => Math.round(s === 'peek' ? SHEET.peek : s === 'full' ? innerHeight - SHEET.top : innerHeight * SHEET.half);
 const sheetParts = [panelEl, $('.ctl'), $('#note'), $('.maplibregl-ctrl-bottom-right')];      // everything that sits on or above the sheet
-function setSheet(px) { for (const n of sheetParts) n.style.setProperty('--sheet', `${px}px`); shines.forEach((g) => { if (g.corner < Infinity) g.box = null; }); }
+function setSheet(px) { for (const n of sheetParts) n.style.setProperty('--sheet', `${px}px`); shines.forEach((g) => { if (g.corner < Infinity) g.box = null; }); if (GL.on) stir(); }
 function setSnap(s) {
     snap = s;
     setSheet(sheetPx(s));
@@ -1210,4 +1404,9 @@ setSnap('half');
 render();
 map.setPadding(pad());
 renderSaved(); openLink(); findFile();
+if (address.has('fps')) {                                     // add ?fps to the address: shows how smooth this device really runs it
+    const box = el('div', { style: 'position:fixed;z-index:99;left:8px;top:45%;padding:6px 10px;border-radius:8px;background:#000c;color:#fff;font:600 13px/1.4 monospace;white-space:pre;pointer-events:none' }); document.body.append(box);
+    let from = performance.now(), last = from, n = 0, slow = 0;
+    requestAnimationFrame(function count(t) { n++; slow = Math.max(slow, t - last); last = t; if (t - from > 700) { box.textContent = `${Math.round(n * 1000 / (t - from))} fps\nslowest ${Math.round(slow)} ms\n${GL.on ? 'new' : 'old'} glass`; from = t; n = slow = 0; } requestAnimationFrame(count); });
+}
 })();

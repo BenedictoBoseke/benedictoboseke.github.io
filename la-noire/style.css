@@ -80,6 +80,12 @@ svg { display: block; }
 .gpill[aria-pressed="true"] .glass { background: var(--glass-on); }
 .gpill:not([aria-pressed="true"]) svg { display: none; }
 
+/* Phones: the script draws all this glass inside the map (see "Phone glass"), so the page only has to move the labels */
+.is-gl .map-fade, .is-gl .lens-fill, .is-gl .g .shine, .is-gl .panel .shine { display: none; }
+.is-gl .g > .glass, .is-gl .panel > .glass, .is-gl .lens { background: none !important; -webkit-backdrop-filter: none !important; backdrop-filter: none !important; box-shadow: none !important; transition: none; }
+.is-gl .panel { box-shadow: none; }
+.is-gl .g { will-change: transform; }
+
 /* Filter bar with the sliding lens */
 .seg { flex: none; display: flex; height: var(--bar); padding: 0 3px; touch-action: none; user-select: none; -webkit-user-select: none; }
 .seg button { padding: 0 16px; font-weight: 600; font-size: 14px; text-align: center; white-space: nowrap; border-radius: 99px; color: rgba(255,255,255,.82); text-shadow: 0 1px 3px rgba(0,0,0,.45); transition: color var(--t-base); outline-offset: -4px; }
