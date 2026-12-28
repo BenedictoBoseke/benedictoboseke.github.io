@@ -1,6 +1,9 @@
 /* The two glass colours. Registered as colours so they can fade from one to the next */
-@property --glass-a { syntax: '<color>'; inherits: true; initial-value: transparent; }
-@property --glass-b { syntax: '<color>'; inherits: true; initial-value: transparent; }
+@property --glass-a { syntax: '<color>'; inherits: false; initial-value: transparent; }
+@property --glass-b { syntax: '<color>'; inherits: false; initial-value: transparent; }
+/* Height of the phone sheet. Like the colours above it isn't inherited: the script sets it on the few pieces
+   that use it, so dragging the sheet doesn't restyle the whole page */
+@property --sheet { syntax: '<length>'; inherits: false; initial-value: 440px; }
 
 /* Layout reference: Sweatpals map view (black floating panel, grey pills, white pins, round white map buttons) */
 :root {
@@ -267,7 +270,7 @@ body:not(.is-panel-closed) .reopen { display: none; }
 /* ================= Phone: panel becomes a bottom sheet ================= */
 @media (max-width: 719px) {
     :root { --edge: 12px; }
-    .panel { left: 0; right: 0; top: auto; bottom: 0; width: auto; height: var(--sheet, 50dvh); border-radius: var(--r-panel) var(--r-panel) 0 0; transition: height var(--t-sheet) var(--ease); }
+    .panel { left: 0; right: 0; top: auto; bottom: 0; width: auto; height: var(--sheet); border-radius: var(--r-panel) var(--r-panel) 0 0; transition: height var(--t-sheet) var(--ease); }
     .panel.is-dragging { transition: none; }
     .panel .glass--panel { bottom: auto; height: calc(100dvh + 40px); }      /* fixed height: dragging the sheet only reveals more of it */
     .is-panel-closed .panel { transform: none; visibility: visible; }
@@ -279,13 +282,14 @@ body:not(.is-panel-closed) .reopen { display: none; }
     .top { flex-wrap: wrap; gap: 8px; }
     .seg { order: 9; flex: 1 1 100%; max-width: 440px; }
     .seg button { flex: 1 1 auto; padding: 0 clamp(5px, 2.5vw, 16px); }
-    .ctl { bottom: calc(var(--sheet, 50dvh) + 12px); transition: bottom var(--t-sheet) var(--ease), opacity var(--t-fast); }
+    .ctl { bottom: 12px; transform: translateY(calc(-1 * var(--sheet))); transition: transform var(--t-sheet) var(--ease), opacity var(--t-fast); }
+    .panel.is-dragging ~ .ctl { transition: none; }
     .ctl button:first-child { margin-bottom: 0; }
     .ctl .zoom { display: none; }                      /* pinch does this on phones */
-    .note { bottom: calc(var(--sheet, 50dvh) + 12px); left: 12px; transform: none; padding: 0 16px; }
+    .note { bottom: 12px; left: 12px; transform: translateY(calc(-1 * var(--sheet))); padding: 0 16px; }
     .is-full .note { display: none; }
     .is-full .ctl { opacity: 0; pointer-events: none; }
-    .maplibregl-ctrl-bottom-right { bottom: var(--sheet, 50dvh); right: 60px; }
+    .maplibregl-ctrl-bottom-right { bottom: 0; right: 60px; transform: translateY(calc(-1 * var(--sheet))); }
     .toast { bottom: auto; top: 120px; transform: translate(-50%, -190px); }
     .photos { --photo-h: 132px; }                      /* half-open sheet: leaves room for the directions */
     .is-full .photos { --photo-h: 210px; }

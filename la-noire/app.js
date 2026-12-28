@@ -20,6 +20,9 @@ const MAX_RESULTS = 60;           // search results shown
 const SHEET = { peek: 132, half: 0.52, top: 120 };  // phone sheet: lowest height in px, middle as a share of the screen, and px left free above it when fully open (clears the filter bar)
 const PHONE = matchMedia('(max-width: 719px)');
 const CALM = matchMedia('(prefers-reduced-motion: reduce)');
+const TOUCH = matchMedia('(pointer: coarse)').matches;      // phones and tablets: lighter effects, see BEND_ON_TOUCH and MAX_SHARPNESS
+const BEND_ON_TOUCH = false;      // true = phones bend the map at the glass edges too (Android only). Looks richer, costs smoothness
+const MAX_SHARPNESS = 2;          // phones: pixels drawn per point. 3 = sharper map on newer phones, but over twice the work
 
 const GUIDE_SITES = [
     { label: 'Google',  url: 'https://www.google.com/search?q={q}' },
@@ -194,7 +197,7 @@ const TZ = 15, TILE = 128, BOX = 60;     // tile zoom, tile size on screen, thum
 function thumb(loc) {
     const src = PHOTOS[loc.id] ? `img/${loc.id}-s.webp` : loc.media[0];
     if (!src) return streetThumb(loc);
-    const box = el('span', { class: 'thumb thumb--photo' }, el('img', { src, alt: '', loading: 'lazy', onerror: () => box.replaceWith(streetThumb(loc)) }));
+    const box = el('span', { class: 'thumb thumb--photo' }, el('img', { src, alt: '', loading: 'lazy', decoding: 'async', onerror: () => box.replaceWith(streetThumb(loc)) }));
     return box;
 }
 function streetThumb(loc) {
@@ -290,6 +293,7 @@ const map = new maplibregl.Map({
     },
     center: cfg.center, zoom: PHONE.matches ? 11.5 : 12.6, minZoom: 8, maxZoom: ZOOM_IN_MAX,      // minZoom is replaced by limitZoom() below
     maxBounds: [[-2.4, -0.9], [0.9, 2.2]], renderWorldCopies: false,
+    ...(TOUCH && { pixelRatio: Math.min(devicePixelRatio || 1, MAX_SHARPNESS) }),
     dragRotate: false, pitchWithRotate: false, touchPitch: false, attributionControl: false,
 });
 map.touchZoomRotate.disableRotation();
@@ -411,8 +415,8 @@ function limitZoom() {
     markLimits();
 }
 function markLimits() {                                      // fade + and − when they can't go further
-    $('#zout').setAttribute('aria-disabled', String(map.getZoom() <= map.getMinZoom() + .01));
-    $('#zin').setAttribute('aria-disabled', String(map.getZoom() >= map.getMaxZoom() - .01));
+    for (const [id, off] of [['#zout', map.getZoom() <= map.getMinZoom() + .01], ['#zin', map.getZoom() >= map.getMaxZoom() - .01]])
+        if ($(id).getAttribute('aria-disabled') !== String(off)) $(id).setAttribute('aria-disabled', String(off));
 }
 map.on('resize', limitZoom);
 map.on('zoom', markLimits);
@@ -599,7 +603,7 @@ function renderPills() {
 // ---------- Liquid glass ----------
 // A small picture tells the browser, for every pixel, where to look instead. The middle looks straight
 // through; the rim looks inwards, which is how a thick rounded edge bends light.
-const CAN_BEND = /Chrome\//.test(navigator.userAgent);      // only Chrome, Edge and similar can bend a live background
+const CAN_BEND = /Chrome\//.test(navigator.userAgent) && (!TOUCH || BEND_ON_TOUCH);      // only Chrome, Edge and similar can bend a live background
 const defs = document.querySelector('svg defs');
 const svgEl = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
 const BLEED = 12;      // px the picture extends past the glass, so the edge never reads empty pixels
@@ -672,12 +676,12 @@ const falloff = (d, reach) => { const e = clamp01(1 - d / reach); return e * e *
 // Colour of the light. It fades along with the glass
 const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
 const tone = { a: null, b: null, k: 0, ta: null, tb: null, tk: 0 };      // two colours and how strong, now and where they're heading
-const toned = (at, share) => tone.a.map((v, i) => Math.round(255 + (v + (tone.b[i] - v) * at - 255) * tone.k * share)).join();      // at: 0 = top left, 1 = bottom right
+const toned = (at, share) => { const { a, b } = tone, k = tone.k * share, c = (i) => Math.round(255 + (a[i] + (b[i] - a[i]) * at - 255) * k); return `${c(0)},${c(1)},${c(2)}`; };      // at: 0 = top left, 1 = bottom right
+const tinted = document.querySelectorAll('.glass, .lens-fill');
 function paintGlass() {
     const v = view(), cat = v.name === 'cat' ? v.cat : v.name === 'detail' ? locById.get(v.id).cat : 0;
     const [a, b] = cat ? [colorOf(catById.get(cat)), GLASS_SECOND] : GLASS_COLORS[state.group ? groupById.get(state.group).title : 'All'] || GLASS_COLORS.All;
-    const css = document.documentElement.style;
-    if (state.tint) { css.setProperty('--glass-a', a); css.setProperty('--glass-b', b); } else { css.removeProperty('--glass-a'); css.removeProperty('--glass-b'); }
+    for (const { style } of tinted) if (state.tint) { style.setProperty('--glass-a', a); style.setProperty('--glass-b', b); } else { style.removeProperty('--glass-a'); style.removeProperty('--glass-b'); }
     document.documentElement.classList.toggle('is-tinted', state.tint);
     $('#tint').setAttribute('aria-checked', String(state.tint));
     Object.assign(tone, { ta: rgb(a), tb: rgb(b), tk: +state.tint });
@@ -695,8 +699,9 @@ function fadeTone(dt) {                                     // true while the co
 function makeShine(parent, { samples, glow, rect, corner = Infinity, fill = GLASS.fillLight, reach = GLASS.fillReach }) {
     const canvas = el('canvas', { class: 'shine', 'aria-hidden': 'true' });
     parent.prepend(canvas);
+    if (TOUCH) samples /= 2;                                 // half the points still look smooth on a small screen
     return { canvas, ctx: canvas.getContext('2d'), rect, glow, corner, fill, reach, n: samples, edge: new Float32Array(samples * 2), next: new Float32Array(samples * 2),
-        w: 0, h: 0, pts: [], angle: REST_ANGLE, vangle: 0, home: REST_ANGLE, fx: 0, fy: 0, vfx: 0, vfy: 0, dirty: true };
+        w: 0, h: 0, pts: [], angle: REST_ANGLE, vangle: 0, home: REST_ANGLE, fx: 0, fy: 0, vfx: 0, vfy: 0, hot: 0, dirty: true };
 }
 // Points along the outline, left to right over the top, then right to left underneath, each with the direction it faces
 function outline(g, w, h) {
@@ -712,7 +717,7 @@ function outline(g, w, h) {
     }
     g.pts = [...top, ...top.map(([x, y, nx, ny]) => [x, h - y, nx, -ny]).reverse()];
     g.step = len / (g.n - 1); g.w = w; g.h = h; g.q = q; g.dirty = true;
-    const dpr = Math.min(devicePixelRatio || 1, g.corner < Infinity ? 2 : 3);
+    const dpr = Math.min(devicePixelRatio || 1, MAX_SHARPNESS);
     g.canvas.width = Math.round(w * dpr); g.canvas.height = Math.round(h * dpr);
     g.sx = g.canvas.width / w; g.sy = g.canvas.height / h;
 }
@@ -724,7 +729,7 @@ const shines = glassy.map((host) => {
 // Positions are measured without the lean, so the glass can't chase its own movement
 function measure() {
     for (const g of shines) {
-        if (!g.host) continue;
+        if (!g.host) { if (g.corner < Infinity) { g.box = null; g.dirty = true; } continue; }      // panels: read again when next needed
         const up = g.host.offsetParent?.getBoundingClientRect();
         g.box = { l: g.host.offsetLeft + (up?.left || 0), t: g.host.offsetTop + (up?.top || 0), w: g.host.offsetWidth, h: g.host.offsetHeight };
         g.dirty = true;
@@ -734,9 +739,10 @@ function measure() {
 // The list panel and the menu: same light, but they don't lean, so the text you're reading holds still
 for (const [host, layer] of [[panelEl, panelGlass], [menuEl, menuGlass]]) {
     const g = makeShine(layer, { samples: 150, glow: true, corner: PANEL_R, fill: GLASS.panelFill, reach: GLASS.panelReach, rect: () => {
-        if (g.seen !== torch.last) { const b = host.getBoundingClientRect(); g.seen = torch.last; g.box = { l: b.left, t: b.top, w: layer.offsetWidth, h: layer.offsetHeight }; }     // measured once per frame
+        if (!g.box) { const b = host.getBoundingClientRect(); g.box = { l: b.left, t: b.top, w: layer.offsetWidth, h: layer.offsetHeight }; }      // kept until it moves
         return g.box;
     } });
+    for (const t of ['transitionend', 'animationend']) host.addEventListener(t, (e) => { if (e.target === host) { g.box = null; stir(); } });
     shines.push(g);
 }
 const sizes = new ResizeObserver(measure);
@@ -765,8 +771,8 @@ function flowGlass(g, dt) {
 
     // pour, spread, drain
     const u = g.edge, v = g.next, m = u.length, mix = Math.min(.45, GLASS.flow * dt / (g.step * g.step)), reach = GLASS.rimReach * (1 + .35 * torch.press);
-    let most = 0;
-    for (let i = 0; i < m; i++) {
+    let most = 0, hot = 0;
+    if (near || g.hot > .001) for (let i = 0; i < m; i++) {      // dark edge and no light around: nothing to work out
         let want = 0;
         if (near) {
             const [px, py, nx, ny] = g.pts[i], ex = lx - px, ey = ly - py, d = Math.hypot(ex, ey), facing = (ex * nx + ey * ny) / Math.hypot(d, 18);   // 18 px = height of the light above the glass
@@ -774,9 +780,9 @@ function flowGlass(g, dt) {
         }
         const to = calm ? want : u[i] + (want - u[i]) * Math.min(1, (want > u[i] ? GLASS.rise : GLASS.drain) * dt);
         v[i] = calm ? to : to + mix * (u[(i + 1) % m] + u[(i + m - 1) % m] - 2 * u[i]);
-        most = Math.max(most, Math.abs(v[i] - u[i]));
-    }
-    g.edge = v; g.next = u;
+        most = Math.max(most, Math.abs(v[i] - u[i])); hot = Math.max(hot, v[i]);
+    } else if (g.hot) { u.fill(0); v.fill(0); }
+    g.edge = v; g.next = u; g.hot = hot;
     if (most > .0015) busy = true;
 
     // gel: lean toward the light, swell when pressed
@@ -816,10 +822,11 @@ function drawGlass(g) {
         const side = .5 * (nx * ax + ny * ay) + .5 * ((x - w / 2) / (w / 2) * ax + (y - h / 2) / (h / 2) * ay) / 1.3;     // which way this bit of edge faces
         const still = .07 + rest * clamp01(side) ** 1.6 + rest * .45 * clamp01(-side) ** 2, glow = clamp01(g.edge[i]) * GLASS.rimLight;
         const color = toned((x / w + y / h) / 2, GLASS.rimColor * (1 - .45 * glow));      // whiter right next to the light
-        return [clamp01(still + glow * (1 - still)), glow * .6].map((v) => `rgba(${color},${v.toFixed(3)})`);
+        return [`rgba(${color},${clamp01(still + glow * (1 - still)).toFixed(3)})`, `rgba(${color},${(glow * .6).toFixed(3)})`];
     };
     const trace = (line, halo, path) => {
         for (const [style, wide] of [[halo, 3.5], [line, 1.3]]) {      // a soft bloom, then the crisp edge; px
+            if (style === halo && g.hot < .004) continue;    // no light on this piece, so no bloom to draw
             c.save();
             if (style === halo) {                            // keep only the blurred shadow: the stroke itself is moved out of view first
                 const away = g.canvas.width * 2;
@@ -873,11 +880,12 @@ function aim(e) {
     if (torch.lit < .03) for (const o of [torch.a, torch.b]) Object.assign(o, { x: torch.x, y: torch.y, vx: 0, vy: 0 });     // light was off: start here, don't fly in
     torch.on = true; stir();
 }
-addEventListener('pointermove', aim);
-addEventListener('pointerdown', (e) => { torch.down = !!e.target.closest?.('.g, .panel button'); aim(e); });
+// A finger only lights the glass when it lands on glass. Moving the map or the sheet leaves the light asleep
+addEventListener('pointermove', (e) => { if (e.pointerType !== 'touch' || torch.down) aim(e); });
+addEventListener('pointerdown', (e) => { torch.down = !!e.target.closest?.('.g, .panel button:not(.handle)'); if (e.pointerType !== 'touch' || torch.down) aim(e); });
 for (const t of ['pointerup', 'pointercancel']) addEventListener(t, (e) => { torch.down = false; if (e.pointerType === 'touch') torch.on = false; stir(); });
 document.documentElement.addEventListener('pointerleave', () => { torch.on = torch.down = false; stir(); });
-map.on('move', () => {                                      // touch screens: the resting light shifts as the map moves
+map.on('moveend', () => {                                   // touch screens: the resting light swings round once the map has stopped
     if (CALM.matches || HOVERS.matches) return;
     const c = map.getCenter(), k = 2 ** map.getZoom() * .012;
     shines.forEach((g) => { g.home = REST_ANGLE + Math.sin((c.lng + c.lat) * k); });
@@ -886,7 +894,7 @@ map.on('move', () => {                                      // touch screens: th
 
 // The selection lens: a spring slides it, speed stretches it, movement lifts it into clear glass
 const seg = $('#seg'), lensEl = $('#lens'), lensFill = $('#lens-fill');
-const lens = { x: 0, w: 0, vx: 0, vw: 0, lift: 0, tx: 0, tw: 0, ready: false, held: false, raf: 0, last: 0 };
+const lens = { x: 0, w: 0, vx: 0, vw: 0, lift: 0, tx: 0, tw: 0, ready: false, held: false, raf: 0, last: 0, h: 0 };
 {   // the lens catches the same light on its own edge
     const bar = shines.find((g) => g.host === seg);
     shines.push(makeShine(lensEl, { samples: 40, glow: false, rect: () => ({ l: bar.box.l + bar.fx + lens.x, t: bar.box.t + bar.fy + 4, w: lens.w, h: bar.box.h - 8 }) }));
@@ -895,13 +903,11 @@ const lensGlass = CAN_BEND ? bender('glass-lens', { rim: GLASS.lensRim, bend: GL
 if (lensGlass) lensEl.style.backdropFilter = 'url(#glass-lens)';
 function drawLens() {
     const pull = CALM.matches ? 0 : Math.min(Math.abs(lens.vx) / 5000, 1) * GLASS.stretch, up = CALM.matches ? 0 : lens.lift;
-    lensEl.style.width = `${lens.w}px`;
-    lensEl.style.transform = `translateX(${lens.x}px) scale(${1 + pull + up * GLASS.lift * .5}, ${1 - pull * .5 + up * GLASS.lift})`;
-    lensEl.style.setProperty('--lift', up.toFixed(3));
-    lensFill.style.cssText = `width:${lensEl.style.width};transform:${lensEl.style.transform};--lift:${up.toFixed(3)}`;
+    const at = `translateX(${lens.x}px) scale(${1 + pull + up * GLASS.lift * .5}, ${1 - pull * .5 + up * GLASS.lift})`;
+    for (const { style } of [lensEl, lensFill]) { style.width = `${lens.w}px`; style.transform = at; style.setProperty('--lift', up.toFixed(3)); }
     seg.classList.toggle('is-loose', lens.held || lens.lift > .35);      // the label turns black once the lens has nearly landed
     stir();
-    lensGlass?.size(lens.w, lensEl.offsetHeight);
+    lensGlass?.size(lens.w, lens.h);
     lensGlass?.strength(up);          // flat at rest, so the selected label stays crisp
 }
 function stepLens(now) {
@@ -924,8 +930,8 @@ function moveLens({ jump = false } = {}) {
     const b = seg.querySelector('[aria-pressed="true"]');
     if (!b || !b.offsetWidth || !lens.tw && !lens.ready && !jump) return;
     const same = lens.tw === b.offsetWidth;
-    lens.tx = b.offsetLeft; lens.tw = b.offsetWidth;
-    if (!same) lensGlass?.shape(lens.tw, lensEl.offsetHeight);
+    lens.tx = b.offsetLeft; lens.tw = b.offsetWidth; lens.h = lensEl.offsetHeight;
+    if (!same) lensGlass?.shape(lens.tw, lens.h);
     if (jump) { Object.assign(lens, { x: lens.tx, w: lens.tw, vx: 0, vw: 0, lift: 0, ready: true }); drawLens(); } else wake();
 }
 // Runs at the start, on resize, and when the font arrives and changes the label widths
@@ -1107,7 +1113,7 @@ function photo(src) {
 
 function setClosed(on) {
     state.closed = on; save();
-    document.body.classList.toggle('is-panel-closed', on);
+    document.body.classList.toggle('is-panel-closed', on); measure();
     map.easeTo({ padding: pad(), duration: CALM.matches ? 0 : 280 });
     (on ? $('#reopen') : $('.collapse'))?.focus({ preventScroll: true });
 }
@@ -1116,9 +1122,11 @@ $('#reopen').onclick = () => setClosed(false);
 // ---------- Phone sheet: drag the top of the panel, or tap the handle ----------
 let snap = 'half';
 const sheetPx = (s) => Math.round(s === 'peek' ? SHEET.peek : s === 'full' ? innerHeight - SHEET.top : innerHeight * SHEET.half);
+const sheetParts = [panelEl, $('.ctl'), $('#note'), $('.maplibregl-ctrl-bottom-right')];      // everything that sits on or above the sheet
+function setSheet(px) { for (const n of sheetParts) n.style.setProperty('--sheet', `${px}px`); shines.forEach((g) => { if (g.corner < Infinity) g.box = null; }); }
 function setSnap(s) {
     snap = s;
-    document.documentElement.style.setProperty('--sheet', `${sheetPx(s)}px`);
+    setSheet(sheetPx(s));
     document.body.classList.toggle('is-full', s === 'full');
 }
 {
@@ -1131,7 +1139,7 @@ function setSnap(s) {
         if (!d.on && Math.abs(dy) < 8) return;                    // 8 px before a touch counts as a drag
         d.on = dragged = true; panel.classList.add('is-dragging');
         d.now = Math.max(SHEET.peek - 20, Math.min(sheetPx('full'), d.h + dy));
-        document.documentElement.style.setProperty('--sheet', `${d.now}px`);
+        setSheet(d.now);
     });
     const end = (e) => {
         if (!d) return;
