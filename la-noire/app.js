@@ -1,538 +1,1205 @@
-/* L.A. Noire map — MapGenie clone.
- * Data:     data/map-data.js   (window.MAP_DATA, snapshot of MapGenie's map)
- * Icons:    data/atlas.js      (window.ATLAS, MapGenie's sprite sheet)
- * Progress: localStorage, seeded once from data/progress-seed.js
- */
 (() => {
-    'use strict';
+'use strict';
 
-    // ---------- Tweakables ----------
-    const STORAGE_KEY = 'lanoire-map:v1';
-    const MARKER_SIZE = 0.75;          // marker scale (1 = MapGenie's 33×44 px pin)
-    const FOUND_MARKER_OPACITY = 0.4;  // opacity of found pins when "Hide found" is off
-    const GLYPH_PX = 16;               // sidebar/tracker icon size in px (keep in sync with .glyph in CSS)
-    const FOCUS_ZOOM = 14;             // zoom used when jumping to a location (search, links)
-    const FLY_DURATION = 900;          // ms for the fly-to animation
-    const MAX_SEARCH_RESULTS = 60;
-    const MOBILE_BREAKPOINT = 768;     // below this the sidebar starts closed
-    const TOAST_MS = 1800;             // how long toasts stay up
-    const POPUP_PADDING = 16;          // min gap (px) kept between an open popup and the map edge
+// ---------- Tweakables ----------
+const STORAGE_KEY = 'lanoire-map:v1';            // don't rename: everyone's saved progress is under this key
+const BACKUP_KEY = 'lockhart:backups';
+const KEEP_BACKUPS = 12;          // how many earlier saves to keep
+const LIVE_URL = 'https://benedictoboseke.github.io/la-noire/';
+const PIN_W = 32;                 // pin width in px (height follows)
+const SELECTED_SCALE = 1.35;      // how much bigger the selected pin is
+const CLUSTER_MAX_ZOOM = 12;      // pins stop grouping above this zoom
+const CLUSTER_RADIUS = 34;        // px: how close pins must be to group
+const MAP_BRIGHTNESS = 0.8;       // 1 = original tiles, lower = darker
+const ZOOM_OUT_EXTRA = 0;         // how far past "whole city fits" you can zoom out (0.5 = a bit further)
+const ZOOM_IN_MAX = 16;           // closest zoom; the map images get very blurry past this, and every pin is already separate
+const FOCUS_ZOOM = 14;            // zoom used when jumping to a location
+const FLY_MS = 900;               // ms for the fly-to
+const TOAST_MS = 5000;            // ms a message with Undo stays up
+const MAX_RESULTS = 60;           // search results shown
+const SHEET = { peek: 132, half: 0.52, top: 120 };  // phone sheet: lowest height in px, middle as a share of the screen, and px left free above it when fully open (clears the filter bar)
+const PHONE = matchMedia('(max-width: 719px)');
+const CALM = matchMedia('(prefers-reduced-motion: reduce)');
 
-    // Guide links shown in every popup. {q} = the search text built by guideQuery().
-    // Add, remove or reorder entries freely.
-    const GUIDE_SITES = [
-        { label: 'Google',  url: 'https://www.google.com/search?q={q}' },
-        { label: 'YouTube', url: 'https://www.youtube.com/results?search_query={q}' },
-        { label: 'Wiki',    url: 'https://lanoire.fandom.com/wiki/Special:Search?query={q}', wiki: true },
-    ];
-    // Extra words appended per category so searches land on the right kind of guide.
-    const GUIDE_SUFFIX = {
-        'Gold Film Reel': 'gold film reel location',
-        'Golden Record': 'golden record location',
-        'Landmark': 'landmark location',
-        'Newspaper': 'newspaper location',
-        'Novel': 'novel location',
-        'Police Badge': 'police badge location',
-        'Vehicle': 'hidden vehicle location',
-        'Story Case': 'case walkthrough',
-        'Street Crime': 'street crime walkthrough',
-        'Clue': 'clue location',
+const GUIDE_SITES = [
+    { label: 'Google',  url: 'https://www.google.com/search?q={q}' },
+    { label: 'YouTube', url: 'https://www.youtube.com/results?search_query={q}' },
+    { label: 'Wiki',    url: 'https://lanoire.fandom.com/wiki/Special:Search?query={q}', wiki: true },
+];
+const GUIDE_SUFFIX = {
+    'Gold Film Reel': 'gold film reel location', 'Golden Record': 'golden record location', 'Landmark': 'landmark location',
+    'Newspaper': 'newspaper location', 'Novel': 'novel location', 'Police Badge': 'police badge location',
+    'Vehicle': 'hidden vehicle location', 'Story Case': 'case walkthrough', 'Street Crime': 'street crime walkthrough', 'Clue': 'clue location',
+};
+// Plural names for list headings
+const PLURAL = {
+    'Point of Interest': 'Points of interest', 'Police Station': 'Police stations', 'Gold Film Reel': 'Gold film reels',
+    'Golden Record': 'Golden records', 'Landmark': 'Landmarks', 'Newspaper': 'Newspapers', 'Novel': 'Novels',
+    'Police Badge': 'Police badges', 'Vehicle': 'Vehicles', 'Story Case': 'Story cases', 'Street Crime': 'Street crimes',
+    'Character': 'Characters', 'Clue': 'Clues',
+};
+
+// One colour per category: map pins, list icons, rings and thumbnail dots all use it.
+const COLORS = {
+    'Point of Interest': '#c9d1da', 'Police Station': '#4c8dff',
+    'Gold Film Reel': '#ffd52e', 'Golden Record': '#ff8a3d', 'Landmark': '#2fd17c', 'Newspaper': '#d8b48c',
+    'Novel': '#b07bff', 'Police Badge': '#2fd0ea', 'Vehicle': '#ff5a5a',
+    'Story Case': '#ff6fc0', 'Street Crime': '#b5ea3a', 'Character': '#a8f5dc', 'Clue': '#8fa2ff',
+};
+const colorOf = (cat) => COLORS[cat.title] || '#ffffff';
+
+// Colored glass (switch in the menu). [top left, bottom right] for each filter in the top bar.
+// Inside a category or location the first colour is that category's own, from COLORS above.
+const COLORED_GLASS = true;       // is it on for first-time visitors?
+const GLASS_COLORS = {
+    'All': ['#ff9a3d', '#2b6cb0'], 'Locations': ['#2fd0ea', '#3a6cf0'], 'Collectibles': ['#ffd52e', '#2fae6b'],
+    'Cases': ['#ff6fc0', '#7a4bd6'], 'Other': ['#a8f5dc', '#8a7dff'],
+};
+const GLASS_SECOND = '#2b6cb0';   // bottom right colour inside a category
+
+// Liquid glass: the top bar and the list panel
+const GLASS = {
+    rim: 15,            // px: width of the curved edge that bends the map
+    bend: 44,           // how far the rim bends what's behind it (0 = flat glass)
+    fringe: 5,          // colour split at the rim, like a prism (0 = none)
+    blur: 1.6,          // frosting; higher = milkier, less see-through
+    panelBlur: 11,      // px: frosting of the list panel. Lower = clearer glass, but the text gets harder to read
+    panelRim: 20,       // px: curved edge of the panel (at most --r-panel)
+    panelBend: 64,      // how far that edge bends the map
+    panelFill: .13,     // glow under the cursor inside the panel (kept low, it sits behind text)
+    panelReach: 280,    // px: how far that glow spreads
+    // Liquid light: follows the cursor or finger
+    fillReach: 170,     // px: how far the glow reaches inside the glass
+    fillLight: .28,     // glow brightness (0 to 1)
+    rimReach: 260,      // px: how far away the light starts to catch the edge
+    rimLight: 1,        // edge brightness (0 to 1)
+    rimRest: .42,       // edge brightness with no light nearby
+    rimColor: .75,      // colored glass: how much colour the edge light takes (0 = white)
+    fillColor: .6,      // colored glass: how much colour the glow takes
+    chase: 130,         // how eagerly the light follows the cursor; lower = heavier, lags more
+    chaseDamp: 15,      // lower = the light swings past the cursor before settling
+    rise: 16,           // how fast the edge lights up (per second)
+    drain: 3.6,         // how fast it fades after the light moves on; lower = longer trail
+    flow: 1100,         // how quickly light spreads along the edge
+    flex: 3,            // px the glass leans toward the light (0 = rigid)
+    flexReach: 80,      // px: how near the light must be to pull on the glass
+    flexSpring: 190,    // higher = firmer gel
+    flexDamp: 11,       // lower = more wobble
+    lensRim: 17,        // the same, for the sliding selection lens
+    lensBend: 14,       // keep below lensRim, or letters under the edge break up
+    lensFringe: 0,      // keep at 0: letters under the lens break into rainbow specks otherwise
+    lift: 0.16,         // how much the lens grows while it moves
+    stretch: 0.22,      // most it can stretch at speed
+    stiffness: 330,     // higher = faster slide
+    damping: 25,        // lower = more wobble at the end
+};
+
+// ---------- Data ----------
+const DATA = window.MAP_DATA, ATLAS = window.ATLAS;
+const md = window.markdownit({ html: false });
+const locById = new Map(DATA.locations.map((l) => [l.id, l]));
+const catById = new Map(Object.values(DATA.categories).map((c) => [c.id, c]));
+const groupById = new Map(DATA.groups.map((g) => [g.id, g]));
+const locsByCat = new Map([...catById.keys()].map((id) => [id, []]));
+DATA.locations.forEach((l) => locsByCat.get(l.cat).push(l));
+const PHOTOS = window.PHOTOS || {};      // id -> picture from the L.A. Noire Wiki (made by photos.py)
+const plural = (cat) => PLURAL[cat.title] || cat.title;
+
+// ---------- State ----------
+const stored = (key) => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };      // null = nothing there, damaged or blocked
+const toFound = (ids) => Object.fromEntries(ids.filter((id) => locById.has(+id)).map((id) => [id, true]));
+let backups = stored(BACKUP_KEY) || [];                     // newest first: { at, why, ids }
+const state = (() => {
+    const s = stored(STORAGE_KEY);
+    const seed = window.PROGRESS_SEED?.locations || {};
+    return {
+        found: s?.found || (backups[0] && toFound(backups[0].ids)) || Object.fromEntries(Object.keys(seed).filter((k) => seed[k] && locById.has(+k)).map((k) => [k, true])),
+        hidden: new Set(s?.hidden || []),
+        hideFound: !!s?.hideFound,
+        group: groupById.has(s?.group) ? s.group : 0,      // 0 = All
+        closed: !!s?.closed,
+        tint: s?.tint ?? COLORED_GLASS,
+        savedAt: s?.savedAt || 0,                          // when progress last changed
+        syncedAt: s?.syncedAt || 0,                        // the savedAt that is in the save file
+        day: s?.day || '',                                 // last day an automatic earlier save was made
     };
+})();
+const saveFile = { can: 'showSaveFilePicker' in window, handle: null, mode: 'off', busy: false, timer: 0 };      // mode: off, on, ask (needs permission), gone
+let saveFailed = false;
+const save = () => {
+    let failed = false;
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...state, hidden: [...state.hidden] })); } catch { failed = true; }
+    if (failed && !saveFailed) toast("This browser isn't saving. Export a copy from the menu");
+    saveFailed = failed; renderSaved();
+};
+const isFound = (id) => !!state.found[id];
+const countFound = (list) => list.reduce((n, l) => n + isFound(l.id), 0);
 
-    const DATA = window.MAP_DATA;
-    const ATLAS = window.ATLAS;
-    const md = window.markdownit({ html: false, linkify: false, breaks: false });
+// View stack: home > category > detail
+let stack = [{ name: 'home', scroll: 0 }];
+let query = '';
+const view = () => stack[stack.length - 1];
 
-    const locById = new Map(DATA.locations.map((l) => [l.id, l]));
-    const catById = new Map(Object.values(DATA.categories).map((c) => [c.id, c]));
-    const allCatIds = [...catById.keys()];
-    const locsByCat = new Map(allCatIds.map((id) => [id, []]));
-    DATA.locations.forEach((l) => locsByCat.get(l.cat)?.push(l));
+// ---------- Helpers ----------
+const $ = (s) => document.querySelector(s);
+function el(tag, attrs = {}, ...kids) {
+    const n = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'class') n.className = v;
+        else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+        else if (v !== false && v != null) n.setAttribute(k, v === true ? '' : v);
+    }
+    n.append(...kids.flat().filter((c) => c != null && c !== false));
+    return n;
+}
+const NS = 'http://www.w3.org/2000/svg';
+function icon(name, size = 20) {
+    const s = document.createElementNS(NS, 'svg'), u = document.createElementNS(NS, 'use');
+    s.setAttribute('width', size); s.setAttribute('height', size); s.setAttribute('aria-hidden', 'true');
+    u.setAttribute('href', `#i-${name}`); s.append(u);
+    return s;
+}
+function ring(size, share, color) {
+    const s = document.createElementNS(NS, 'svg'), r = size / 2 - 2, len = 2 * Math.PI * r;
+    s.setAttribute('width', size); s.setAttribute('height', size); s.setAttribute('aria-hidden', 'true');
+    s.setAttribute('class', `ring${share ? '' : ' is-zero'}`);
+    for (const c of ['bg', 'fg']) {
+        const o = document.createElementNS(NS, 'circle');
+        o.setAttribute('class', c); o.setAttribute('cx', size / 2); o.setAttribute('cy', size / 2); o.setAttribute('r', r);
+        if (c === 'fg') { o.setAttribute('stroke-dasharray', len); o.setAttribute('stroke-dashoffset', len * (1 - share)); if (color) o.style.stroke = color; }
+        s.append(o);
+    }
+    return s;
+}
+const SHEET_W = 480;               // icon sheet width in px
+document.head.append(el('style', {}, `.glyph{-webkit-mask-image:url("${ATLAS.png}");mask-image:url("${ATLAS.png}")}`));
+function glyph(cat, px = 20) {
+    const s = ATLAS.sprites[cat.glyph], k = px / s.width;
+    const n = el('span', { class: 'glyph', 'aria-hidden': 'true' });
+    const size = `${SHEET_W * k}px auto`, at = `${-s.x * k}px ${-s.y * k}px`;
+    n.style.cssText = `width:${px}px;height:${px}px;color:${colorOf(cat)};-webkit-mask-size:${size};mask-size:${size};-webkit-mask-position:${at};mask-position:${at}`;
+    return n;
+}
+const roundBtn = (name, label, onclick, cls = '') => el('button', { type: 'button', class: `round ${cls}`, 'aria-label': label, title: label, onclick }, icon(name));
 
-    // ---------- State ----------
-    const state = loadState();
+// One-line hint under a title: the "Location:" part of the notes when there is one
+const plain = (s) => s.replace(/\[([^\]]+)\]\([^)]*\)/g, '$1').replace(/[*_\\]/g, '').replace(/\s+/g, ' ').trim();
+function hint(loc) {
+    const m = /\*\*Location:?\*\*:?\s*([^\n]+(?:\n(?!\s*\n|\*\*)[^\n]+)*)/.exec(loc.desc || '');
+    return plain(m ? m[1] : (loc.desc || ''));
+}
 
-    function loadState() {
-        let saved = null;
-        try { saved = JSON.parse(localStorage.getItem(STORAGE_KEY)); } catch { /* ignore */ }
-        if (saved && saved.found) {
-            return {
-                found: saved.found,
-                hidden: new Set(saved.hidden || []),
-                hideFound: !!saved.hideFound,
-                sidebarClosed: saved.sidebarClosed ?? window.innerWidth < MOBILE_BREAKPOINT,
-                panelCollapsed: !!saved.panelCollapsed,
-            };
+// ---------- Thumbnails: the photo if there is one, otherwise the street around the pin ----------
+const TZ = 15, TILE = 128, BOX = 60;     // tile zoom, tile size on screen, thumb size (match --thumb)
+function thumb(loc) {
+    const src = PHOTOS[loc.id] ? `img/${loc.id}-s.webp` : loc.media[0];
+    if (!src) return streetThumb(loc);
+    const box = el('span', { class: 'thumb thumb--photo' }, el('img', { src, alt: '', loading: 'lazy', onerror: () => box.replaceWith(streetThumb(loc)) }));
+    return box;
+}
+function streetThumb(loc) {
+    const n = 2 ** TZ, rad = loc.lat * Math.PI / 180;
+    const fx = (loc.lng + 180) / 360 * n, fy = (1 - Math.asinh(Math.tan(rad)) / Math.PI) / 2 * n;
+    const x = Math.floor(fx), y = Math.floor(fy);
+    const px = (fx - x) * TILE, py = (fy - y) * TILE;
+    const clamp = (v) => Math.max(0, Math.min(TILE - BOX, v - BOX / 2));
+    const ox = clamp(px), oy = clamp(py);
+    const img = el('img', { src: DATA.map.tiles.replace('{z}', TZ).replace('{x}', x).replace('{y}', y), alt: '', loading: 'lazy', width: TILE, height: TILE });
+    img.style.cssText = `left:${-ox}px;top:${-oy}px`;
+    const dot = el('i'); dot.style.cssText = `left:${px - ox}px;top:${py - oy}px;background:${colorOf(catById.get(loc.cat))}`;
+    return el('span', { class: 'thumb' }, img, dot);
+}
+
+// ---------- City map: where in Los Angeles this is ----------
+const CITY = { west: -1.046, east: -.366, south: .445, north: .955, zoom: 10 };      // the part of the map shown, in map degrees
+const worldX = (lng) => (lng + 180) / 360, worldY = (lat) => (1 - Math.asinh(Math.tan(lat * Math.PI / 180)) / Math.PI) / 2;
+const cityBox = { x: worldX(CITY.west), y: worldY(CITY.north), w: worldX(CITY.east) - worldX(CITY.west), h: worldY(CITY.south) - worldY(CITY.north) };
+const inCity = (l) => ({ x: (worldX(l.lng) - cityBox.x) / cityBox.w * 100, y: (worldY(l.lat) - cityBox.y) / cityBox.h * 100 });      // in %
+const landmarks = DATA.locations.filter((l) => catById.get(l.cat).title === 'Landmark');
+function cityMap(loc, tall) {
+    const cat = catById.get(loc.cat), at = inCity(loc), n = 2 ** CITY.zoom, put = (node, p) => { node.style.left = `${p.x}%`; node.style.top = `${p.y}%`; return node; };
+    const inner = el('span', { class: 'city__in' });
+    for (let x = Math.floor(cityBox.x * n); x < (cityBox.x + cityBox.w) * n; x++) for (let y = Math.floor(cityBox.y * n); y < (cityBox.y + cityBox.h) * n; y++) {
+        const t = put(el('img', { src: DATA.map.tiles.replace('{z}', CITY.zoom).replace('{x}', x).replace('{y}', y), alt: '' }), { x: (x / n - cityBox.x) / cityBox.w * 100, y: (y / n - cityBox.y) / cityBox.h * 100 });
+        t.style.width = `${100 / n / cityBox.w + .15}%`; t.style.height = `${100 / n / cityBox.h + .15}%`;      // .15 % overlap hides seams
+        inner.append(t);
+    }
+    for (const l of locsByCat.get(loc.cat)) if (l !== loc) { const d = put(el('i', { class: isFound(l.id) ? 'is-found' : '' }), inCity(l)); d.style.background = colorOf(cat); inner.append(d); }
+    const icon = glyph(cat, 17), pin = put(el('span', { class: 'city__pin' }, icon), at);
+    icon.style.color = '#000'; pin.style.background = colorOf(cat); inner.append(pin);
+    const near = landmarks.filter((l) => l !== loc).reduce((a, b) => (Math.hypot(b.lng - loc.lng, b.lat - loc.lat) < Math.hypot(a.lng - loc.lng, a.lat - loc.lat) ? b : a));
+    const box = el('button', { type: 'button', 'aria-label': `Where it is in the city. Closest landmark: ${near.title}. Zoom the map out or back in`, title: 'Zoom the map out or back in',
+        onclick: () => { const out = Math.max(11.3, map.getMinZoom()); flyTo(loc, map.getZoom() > out + .5 ? out : FOCUS_ZOOM); } }, inner, el('span', { class: 'city__near' }, `Closest landmark: ${near.title}`));
+    // the short version shows two thirds of the height, slid so the pin is as central as possible
+    const shift = tall ? 0 : Math.max(0, Math.min(100 / 3, at.y - 100 / 3)), seen = tall ? at.y : (at.y - shift) * 1.5;
+    inner.style.top = `${-shift * (tall ? 1 : 1.5)}%`;
+    box.className = `city${tall ? ' is-tall' : ''}${seen > 68 ? ' pin-low' : ''}`;
+    return box;
+}
+
+// ---------- Toast (tap or swipe closes it) ----------
+let toastTimer;
+function toast(msg, undo, label = 'Undo') {
+    const t = $('#toast');
+    t.style.transform = '';
+    t.replaceChildren(el('span', {}, msg), ...(undo ? [el('button', { type: 'button', onclick: () => { closeToast(); undo(); } }, label)] : []));
+    t.classList.add('is-on');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(closeToast, TOAST_MS);
+}
+function closeToast() { clearTimeout(toastTimer); $('#toast').classList.remove('is-on'); $('#toast').style.transform = ''; }
+{
+    const t = $('#toast'); let x0 = null, moved = 0;
+    t.addEventListener('pointerdown', (e) => { x0 = e.clientX; moved = 0; });
+    window.addEventListener('pointermove', (e) => { if (x0 === null) return; moved = e.clientX - x0; if (Math.abs(moved) > 6) t.style.transform = `translate(calc(-50% + ${moved}px), 0)`; });
+    window.addEventListener('pointerup', () => { if (x0 === null) return; x0 = null; if (Math.abs(moved) > 40) closeToast(); else t.style.transform = ''; });
+    window.addEventListener('pointercancel', () => { x0 = null; t.style.transform = ''; });
+    t.addEventListener('click', (e) => { if (Math.abs(moved) > 6) { e.stopPropagation(); e.preventDefault(); return; } if (!e.target.closest('button')) closeToast(); }, true);
+}
+
+// ---------- Which locations are in play ----------
+const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+const index = DATA.locations.map((loc) => ({ loc, title: norm(loc.title), text: norm(`${plain(loc.desc || '')} ${catById.get(loc.cat).title}`) }));
+function searchHits() {
+    const q = norm(query.trim());
+    return index.map((s) => ({ ...s, score: s.title.startsWith(q) ? 0 : s.title.includes(q) ? 1 : s.text.includes(q) ? 2 : -1 }))
+        .filter((s) => s.score >= 0 && !(state.hideFound && isFound(s.loc.id)))
+        .sort((a, b) => a.score - b.score || a.title.localeCompare(b.title)).map((s) => s.loc);
+}
+const groupCats = () => (state.group ? groupById.get(state.group).categories : [...catById.keys()]);
+function shownOnMap() {
+    const cat = stack.find((v) => v.name === 'cat');
+    let list;
+    if (cat) list = locsByCat.get(cat.cat);                       // an open category shows only its own pins
+    else if (query.trim()) list = searchHits();
+    else { const ok = new Set(groupCats().filter((c) => !state.hidden.has(c))); list = DATA.locations.filter((l) => ok.has(l.cat)); }
+    return state.hideFound ? list.filter((l) => !isFound(l.id)) : list;
+}
+
+// ---------- Map ----------
+const cfg = DATA.map;
+const map = new maplibregl.Map({
+    container: 'map',
+    style: {
+        version: 8,
+        sources: { tiles: { type: 'raster', tiles: [cfg.tiles], tileSize: 256, minzoom: cfg.minZoom, maxzoom: cfg.maxZoom, bounds: [-1.406, 0.001, -0.001, 1.405] } },
+        layers: [
+            { id: 'bg', type: 'background', paint: { 'background-color': '#000000' } },
+            { id: 'tiles', type: 'raster', source: 'tiles', paint: { 'raster-saturation': -1, 'raster-brightness-max': MAP_BRIGHTNESS } },
+        ],
+    },
+    center: cfg.center, zoom: PHONE.matches ? 11.5 : 12.6, minZoom: 8, maxZoom: ZOOM_IN_MAX,      // minZoom is replaced by limitZoom() below
+    maxBounds: [[-2.4, -0.9], [0.9, 2.2]], renderWorldCopies: false,
+    dragRotate: false, pitchWithRotate: false, touchPitch: false, attributionControl: false,
+});
+map.touchZoomRotate.disableRotation();
+map.addControl(new maplibregl.AttributionControl({ compact: true, customAttribution: 'Map and data © <a href="https://mapgenie.io" target="_blank" rel="noopener">MapGenie</a>' }), 'bottom-right');
+
+// Pins are drawn here, so colours and size are easy to change
+const RATIO = 3, PIN_H = Math.round(PIN_W * 1.25);
+let sheetImg;
+function drawPin({ fill, edge, ink, cat, number, tick, scale = 1 }) {
+    const w = Math.round((PIN_W + 4) * scale * RATIO), h = Math.round((PIN_H + 4) * scale * RATIO);
+    const c = el('canvas', { width: w, height: h }), x = c.getContext('2d', { willReadFrequently: true });
+    x.scale(scale * RATIO, scale * RATIO); x.translate(2, 2);
+    const r = PIN_W / 2 - 1, cx = PIN_W / 2, cy = r + 1;
+    x.beginPath(); x.arc(cx, cy, r, Math.PI * 0.82, Math.PI * 0.18);
+    x.quadraticCurveTo(cx + r * 0.45, cy + r * 1.05, cx, PIN_H - 1);
+    x.quadraticCurveTo(cx - r * 0.45, cy + r * 1.05, cx + Math.cos(Math.PI * 0.82) * r, cy + Math.sin(Math.PI * 0.82) * r);
+    x.closePath(); x.fillStyle = fill; x.fill();
+    x.lineWidth = 1.5; x.strokeStyle = edge; x.stroke();
+    if (cat) {
+        const s = ATLAS.sprites[cat.glyph], g = PIN_W * 0.56, t = el('canvas', { width: s.width, height: s.height }), tx = t.getContext('2d');
+        tx.drawImage(sheetImg, s.x, s.y, s.width, s.height, 0, 0, s.width, s.height);
+        tx.globalCompositeOperation = 'source-in'; tx.fillStyle = ink; tx.fillRect(0, 0, s.width, s.height);
+        x.drawImage(t, cx - g / 2, cy - g / 2, g, g);
+    } else {
+        x.beginPath(); x.arc(cx, cy, r * 0.74, 0, 7); x.fillStyle = ink; x.fill();
+        x.fillStyle = x.strokeStyle = fill;
+        if (tick) { x.lineWidth = 2.2; x.lineCap = x.lineJoin = 'round'; x.beginPath(); x.moveTo(cx - 5, cy); x.lineTo(cx - 1.5, cy + 3.8); x.lineTo(cx + 5, cy - 3.6); x.stroke(); }
+        else { x.font = `600 ${number > 99 ? 10.5 : 12.5}px Figtree, sans-serif`; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillText(number, cx, cy + 0.8); }
+    }
+    return x.getImageData(0, 0, w, h);
+}
+const mix = (hex, k) => '#' + [1, 3, 5].map((i) => Math.round(parseInt(hex.slice(i, i + 2), 16) * k).toString(16).padStart(2, '0')).join('');   // k: 0 = black, 1 = same colour
+// Pin names: todo:<category>, done:<category>, sel:<category>, group:<left to find>:<category, or 0 when mixed>
+function pinLook(id) {
+    const [kind, v, only] = id.split(':');
+    if (kind === 'group') {
+        const c = +only ? colorOf(catById.get(+only)) : '#ffffff';
+        return +v ? { fill: c, edge: '#000000', ink: '#000000', number: +v } : { fill: '#202020', edge: mix(c, .6), ink: mix(c, .75), tick: true };
+    }
+    const cat = catById.get(+v), c = colorOf(cat);
+    if (kind === 'done') return { fill: mix(c, .16), edge: mix(c, .55), ink: mix(c, .75), cat };       // found: dark, colour only hinted
+    if (kind === 'sel') return { fill: '#ffffff', edge: '#000000', ink: '#000000', cat, scale: SELECTED_SCALE };   // open: big and white
+    return { fill: c, edge: '#000000', ink: '#000000', cat };
+}
+map.on('styleimagemissing', ({ id }) => {
+    if (sheetImg && !map.hasImage(id)) map.addImage(id, drawPin(pinLook(id)), { pixelRatio: RATIO });
+});
+const point = (l) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [l.lng, l.lat] }, properties: { id: l.id, cat: l.cat, found: isFound(l.id) } });
+const selectedId = () => (view().name === 'detail' ? view().id : null);
+function refreshPins() {
+    $('#note').hidden = !(view().name === 'home' && !query.trim() && !shownOnMap().length);
+    const src = map.getSource('pins');
+    if (!src) return;
+    const sel = selectedId();
+    src.setData({ type: 'FeatureCollection', features: shownOnMap().filter((l) => l.id !== sel).map(point) });
+    map.getSource('sel').setData({ type: 'FeatureCollection', features: sel ? [point(locById.get(sel))] : [] });
+}
+// 'style.load', not 'load': 'load' waits for every street tile, so one stuck tile would mean no pins at all
+map.on('style.load', async () => {
+    sheetImg = new Image(); sheetImg.src = ATLAS.png;
+    await sheetImg.decode();
+    // Group numbers use the web font. If it arrives late, redraw them instead of holding up the pins.
+    document.fonts.load('600 12px Figtree').then(() => map.listImages().filter((id) => id.startsWith('group:'))
+        .forEach((id) => map.updateImage(id, drawPin(pinLook(id))))).catch(() => {});
+    map.addSource('pins', { type: 'geojson', data: { type: 'FeatureCollection', features: [] }, cluster: true, clusterRadius: CLUSTER_RADIUS, clusterMaxZoom: CLUSTER_MAX_ZOOM,
+        clusterProperties: { left: ['+', ['case', ['get', 'found'], 0, 1]], lo: ['min', ['get', 'cat']], hi: ['max', ['get', 'cat']] } });       // number on a group = still to find
+    map.addSource('sel', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    const layout = { 'icon-anchor': 'bottom', 'icon-allow-overlap': true, 'icon-ignore-placement': true };
+    map.addLayer({ id: 'pins', type: 'symbol', source: 'pins', layout: { ...layout,
+        'icon-image': ['case', ['has', 'point_count'], ['concat', 'group:', ['get', 'left'], ':', ['case', ['==', ['get', 'lo'], ['get', 'hi']], ['get', 'lo'], 0]], ['concat', ['case', ['get', 'found'], 'done:', 'todo:'], ['get', 'cat']]],
+        'symbol-sort-key': ['case', ['boolean', ['get', 'found'], false], 0, 1] } });
+    map.addLayer({ id: 'sel', type: 'symbol', source: 'sel', layout: { ...layout, 'icon-image': ['concat', 'sel:', ['get', 'cat']] } });
+    map.on('click', 'pins', async (e) => {
+        const p = e.features[0].properties, at = e.features[0].geometry.coordinates;
+        if (p.cluster_id == null) return openDetail(p.id, { fromMap: true });
+        const z = await map.getSource('pins').getClusterExpansionZoom(p.cluster_id);
+        map.easeTo({ center: at, zoom: Math.min(z + 0.3, 15), padding: pad(), duration: 500 });
+    });
+    map.on('mouseenter', 'pins', () => { map.getCanvas().style.cursor = 'pointer'; });
+    map.on('mouseleave', 'pins', () => { map.getCanvas().style.cursor = ''; });
+    refreshPins();
+    const credit = $('.maplibregl-ctrl-attrib');                 // start as just the (i) button
+    credit.classList.remove('maplibregl-compact-show'); credit.removeAttribute('open');
+    const deep = +(new URLSearchParams(location.search).get('locationIds') || '').split(',')[0];
+    if (locById.has(deep)) openDetail(deep);
+    document.body.dataset.ready = '1';
+});
+
+// Space covered by the panel, so "centred" means centred in what you can see
+function pad() {
+    const none = { top: 0, right: 0, bottom: 0, left: 0 };
+    if (PHONE.matches) return { ...none, top: 112, bottom: Math.min(sheetPx(snap), innerHeight * SHEET.half) };
+    return state.closed ? none : { ...none, left: 408 };
+}
+function flyTo(loc, zoom = Math.max(map.getZoom(), FOCUS_ZOOM)) {
+    map.flyTo({ center: [loc.lng, loc.lat], zoom, padding: pad(), duration: CALM.matches ? 0 : FLY_MS });
+}
+// Space kept free around the pins when the whole city is shown, in px
+function cityMargins(p = pad()) {
+    return PHONE.matches ? { top: p.top + 46, right: 70, bottom: p.bottom + 20, left: 30 } : { top: p.top + 68, right: 96, bottom: p.bottom + 48, left: p.left + 48 };
+}
+function fitWhole() {
+    const b = new maplibregl.LngLatBounds();
+    shownOnMap().forEach((l) => b.extend([l.lng, l.lat]));
+    if (b.isEmpty()) return;
+    const margins = cityMargins();
+    map.easeTo({ padding: { top: 0, right: 0, bottom: 0, left: 0 }, duration: 0 });
+    map.fitBounds(b, { padding: margins, maxZoom: 15, duration: CALM.matches ? 0 : 700 });
+}
+$('#note').onclick = () => { groupCats().forEach((c) => state.hidden.delete(c)); state.hideFound = false; changed(); };
+// Zoom-out limit: the whole city just fits the free part of the window. Recalculated when the window changes size.
+const span = (f, k) => { const v = DATA.locations.map((l) => f(l[k])); return Math.max(...v) - Math.min(...v); };
+const cityW = span(worldX, 'lng'), cityH = span(worldY, 'lat');
+function limitZoom() {
+    const m = cityMargins(PHONE.matches ? { top: 112, bottom: innerHeight * SHEET.half } : { top: 0, bottom: 0, left: 408 });      // always counted with the list open, so hiding it doesn't move the map
+    const w = innerWidth - m.left - m.right, h = innerHeight - m.top - m.bottom;
+    const z = Math.log2(Math.min(Math.max(w, 80) / cityW, Math.max(h, 80) / cityH) / 512) - ZOOM_OUT_EXTRA;
+    map.setMinZoom(Math.max(6, Math.min(z - .01, FOCUS_ZOOM - 1)));
+    markLimits();
+}
+function markLimits() {                                      // fade + and − when they can't go further
+    $('#zout').setAttribute('aria-disabled', String(map.getZoom() <= map.getMinZoom() + .01));
+    $('#zin').setAttribute('aria-disabled', String(map.getZoom() >= map.getMaxZoom() - .01));
+}
+map.on('resize', limitZoom);
+map.on('zoom', markLimits);
+limitZoom();
+$('#whole').onclick = fitWhole;
+$('#zin').onclick = () => map.zoomIn();
+$('#zout').onclick = () => map.zoomOut();
+
+// ---------- Found ----------
+function setFound(id, on, { quiet = false } = {}) {
+    const today = new Date().toDateString();
+    if (state.day !== today) { state.day = today; keep('Start of the day'); navigator.storage?.persist?.().catch(() => {}); }      // persist: asks the browser not to clear this site by itself
+    if (on) state.found[id] = true; else delete state.found[id];
+    changed();
+    document.querySelectorAll(`[data-loc="${id}"]`).forEach((row) => {
+        row.classList.toggle('is-found', on);
+        row.querySelector('.tick').setAttribute('aria-pressed', String(on));
+        if (on && state.hideFound) { row.classList.add('is-leaving'); setTimeout(() => { if (row.classList.contains('is-leaving')) row.hidden = true; }, 230); }
+        else { row.hidden = false; row.classList.remove('is-leaving'); }
+    });
+    if (!quiet) toast(on ? 'Marked as found' : 'Marked as not found', () => setFound(id, !on, { quiet: true }));
+}
+function changed() { state.savedAt = Date.now(); save(); redraw(); syncSoon(); }
+function redraw() { refreshPins(); renderTotal(); renderPills(); renderHead(); if (view().name === 'home' && !query.trim()) renderBody({ keep: true }); if (view().name === 'detail') renderFoot(); }
+function replaceProgress(next, msg, why) {
+    const before = state.found;
+    keep(why);
+    state.found = next; changed(); renderBody({ keep: true });
+    toast(msg, () => { state.found = before; changed(); renderBody({ keep: true }); });
+}
+
+// ---------- Keeping progress safe ----------
+// 1. Every change goes to this browser's storage (save, above).
+// 2. Earlier saves: a copy each day, and before anything that replaces your progress.
+// 3. Save file (Chrome and Edge on a computer): a real file, rewritten on every change.
+// 4. Save link: all progress packed into a web address, for phones and other browsers.
+const samePlaces = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
+const foundIds = () => Object.keys(state.found).map(Number).sort((a, b) => a - b);
+function keep(why) {
+    const ids = foundIds(); backups = stored(BACKUP_KEY) || backups;
+    if (!ids.length || (backups[0] && samePlaces(backups[0].ids, ids))) return;
+    backups = [{ at: Date.now(), why, ids }, ...backups].slice(0, KEEP_BACKUPS);
+    try { localStorage.setItem(BACKUP_KEY, JSON.stringify(backups)); } catch { /* save() reports it */ }
+}
+// Another tab changed something: follow along, so an old tab can't overwrite newer progress
+addEventListener('storage', (e) => {
+    if (e.key === BACKUP_KEY) backups = stored(BACKUP_KEY) || backups;
+    const s = e.key === STORAGE_KEY && stored(STORAGE_KEY);
+    if (!s?.found) return;
+    Object.assign(state, { found: s.found, savedAt: s.savedAt || 0, syncedAt: s.syncedAt || 0, day: s.day || '' });
+    redraw(); if (view().name !== 'home') renderBody({ keep: true });
+});
+
+const packFile = (extra) => JSON.stringify({ app: 'lockhart', ...extra, savedAt: state.savedAt, locations: state.found }, null, 1);
+function readFile(text) {                                   // also reads MapGenie exports and older exports from here
+    const json = JSON.parse(text), src = json.locations || json.found || json;
+    return { found: toFound(Object.keys(src).filter((k) => src[k])), savedAt: +json.savedAt || 0, autosave: json.app === 'lockhart' && !!json.autosave };
+}
+// The browser can remember which file it was, but only in this small database
+const kept = (mode, run) => new Promise((done, fail) => {
+    const open = indexedDB.open('lockhart', 1);
+    open.onupgradeneeded = () => open.result.createObjectStore('kv');
+    open.onerror = () => fail(open.error);
+    open.onsuccess = () => {
+        const t = open.result.transaction('kv', mode), r = run(t.objectStore('kv'));
+        t.oncomplete = () => { open.result.close(); done(r.result); };
+        t.onabort = () => { open.result.close(); fail(t.error); };
+    };
+});
+function setFileMode(mode) { saveFile.mode = mode; renderSaved(); }
+function syncSoon() { clearTimeout(saveFile.timer); if (saveFile.mode === 'on') saveFile.timer = setTimeout(syncFile, 400); }
+async function syncFile() {
+    if (saveFile.mode !== 'on' || saveFile.busy) return;
+    const handle = saveFile.handle; saveFile.busy = true;
+    try {
+        const text = await (await handle.getFile()).text();
+        let there = null; try { there = readFile(text); } catch { /* new or damaged file: write a fresh one */ }
+        if (saveFile.handle !== handle) return;
+        if (there && there.savedAt !== state.syncedAt) {    // the file was changed somewhere else, such as another computer
+            const both = state.savedAt > state.syncedAt, before = foundIds();      // changed here too: keep everything found in either
+            keep('Before loading the save file');
+            state.found = both ? { ...there.found, ...state.found } : there.found;
+            state.savedAt = both ? Date.now() : there.savedAt;
+            if (!samePlaces(before, foundIds())) { redraw(); if (view().name !== 'home') renderBody({ keep: true }); toast(`Save file loaded: ${foundIds().length} found`); }
         }
-        // First visit: start from the exported MapGenie progress.
-        const seed = (window.PROGRESS_SEED && window.PROGRESS_SEED.locations) || {};
-        return {
-            found: Object.fromEntries(Object.keys(seed).filter((k) => seed[k] && locById.has(+k)).map((k) => [k, true])),
-            hidden: new Set(),
-            hideFound: false,
-            sidebarClosed: window.innerWidth < MOBILE_BREAKPOINT,
-            panelCollapsed: window.innerWidth < MOBILE_BREAKPOINT,
-        };
+        if (!state.savedAt) state.savedAt = Date.now();
+        const stamp = state.savedAt;
+        if (there?.savedAt !== stamp) { const body = packFile({ autosave: true }), out = await handle.createWritable(); await out.write(body); await out.close(); }
+        if (saveFile.handle !== handle) return;
+        state.syncedAt = stamp; save();
+    } catch (e) {
+        if (saveFile.handle === handle) fileTrouble(e.name === 'NotFoundError' ? 'gone' : 'ask');
+    } finally { saveFile.busy = false; if (saveFile.mode === 'on' && state.savedAt !== state.syncedAt) syncSoon(); }
+}
+function fileTrouble(mode) {
+    setFileMode(mode);
+    if (mode === 'gone') toast('Your save file was moved or deleted', startFile, 'New file'); else toast('Your save file needs reconnecting', reconnectFile, 'Reconnect');
+}
+async function linkFile(handle, syncedAt) {
+    saveFile.handle = handle; state.syncedAt = syncedAt; save(); setFileMode('on');
+    await kept('readwrite', (kv) => kv.put(handle, 'file')).catch(() => {});
+    await syncFile();
+}
+async function startFile() {
+    try { await linkFile(await showSaveFilePicker({ suggestedName: 'lockhart-progress.json', types: FILE_TYPES }), 0); if (saveFile.mode === 'on') toast(`Saving to ${saveFile.handle.name}`); }
+    catch (e) { if (e.name !== 'AbortError') toast("Couldn't save to that file"); }
+}
+async function reconnectFile() {
+    try { if (await saveFile.handle.requestPermission({ mode: 'readwrite' }) === 'granted') { setFileMode('on'); await syncFile(); } } catch { /* still asks next time */ }
+}
+function stopFile() {
+    clearTimeout(saveFile.timer); saveFile.handle = null; state.syncedAt = 0; save(); setFileMode('off');
+    kept('readwrite', (kv) => kv.delete('file')).catch(() => {});
+}
+const FILE_TYPES = [{ description: 'Lockhart progress', accept: { 'application/json': ['.json'] } }];
+async function findFile() {                                 // on every visit: pick up the file from last time
+    const handle = saveFile.can && await kept('readonly', (kv) => kv.get('file')).catch(() => null);
+    if (!handle || saveFile.handle) return;
+    saveFile.handle = handle;
+    const allowed = await handle.queryPermission({ mode: 'readwrite' }).catch(() => 'prompt');
+    if (allowed === 'granted') { setFileMode('on'); syncFile(); } else fileTrouble('ask');
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) syncFile(); });
+
+// Save link: the gaps between the numbers of the found places, packed into letters
+function packLink() {
+    const bytes = []; let last = 0;
+    for (const id of foundIds()) { let gap = id - last; last = id; while (gap > 127) { bytes.push(gap % 128 + 128); gap = Math.floor(gap / 128); } bytes.push(gap); }
+    return `${LIVE_URL}#save=1.${btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+}
+function readLink(code) {
+    const ids = []; let last = 0, gap = 0, unit = 1;
+    for (const c of atob(code.replace(/-/g, '+').replace(/_/g, '/'))) { const b = c.charCodeAt(0); gap += b % 128 * unit; unit *= 128; if (b < 128) { last += gap; ids.push(last); gap = 0; unit = 1; } }
+    return toFound(ids);
+}
+function openLink() {
+    const code = location.hash.match(/^#save=1\.([\w-]+)$/)?.[1];
+    if (!code) return;
+    history.replaceState(history.state, '', location.pathname + location.search);
+    let next = {}; try { next = readLink(code); } catch { /* cut-off link */ }
+    const n = Object.keys(next).length;
+    if (!n) return toast('That save link is incomplete');
+    if (samePlaces(Object.keys(next).map(Number), foundIds())) return toast('You already have this save');
+    if (!state.savedAt || confirm(`Load the save from this link?\n\nIt has ${n} found. You have ${foundIds().length} found here, which moves to "Earlier saves".`)) replaceProgress(next, `Loaded ${n} found locations`, 'Before a save link');
+}
+addEventListener('hashchange', openLink);
+
+function renderSaved() {
+    const bad = saveFailed || saveFile.mode === 'ask' || saveFile.mode === 'gone';
+    $('#saved').classList.toggle('is-bad', bad);
+    const text = saveFailed ? "This browser isn't saving. Export a copy to keep your progress." : { off: 'Saved in this browser.', on: `Saved in this browser and in ${saveFile.handle?.name}.`, ask: 'Saved in this browser. Your save file needs reconnecting.', gone: 'Saved in this browser. Your save file was moved or deleted.' }[saveFile.mode];
+    if ($('#saved').textContent !== text) $('#saved').textContent = text;
+    $('#autosave').hidden = !saveFile.can;
+    $('#autosave').setAttribute('aria-checked', String(saveFile.mode === 'on'));
+    $('#autosave span').textContent = saveFile.mode === 'ask' ? 'Reconnect save file' : 'Save to a file';
+}
+function renderSaves(open) {
+    $('#earlier').setAttribute('aria-expanded', String(open)); $('#saves').hidden = !open;
+    if (!open) return;
+    const when = (at) => new Date(at).toLocaleString([], { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+    $('#saves').replaceChildren(...(backups.length ? backups.map((b) => el('button', { type: 'button', onclick: () => { setMenu(false); replaceProgress(toFound(b.ids), `Restored ${b.ids.length} found locations`, 'Before restoring'); } }, `${b.ids.length} found`, el('small', {}, `${b.why}, ${when(b.at)}`))) : [el('p', {}, 'None yet. One is kept each day you play, and before an import or clear.')]));
+}
+
+// ---------- Top bar ----------
+function renderTotal() {
+    const n = DATA.locations.length, f = countFound(DATA.locations), b = $('#menu-btn');
+    $('#total').replaceChildren(ring(44, f / n), el('b', { class: 'num' }, `${Math.floor(f / n * 100)}%`));
+    b.setAttribute('aria-label', `${f} of ${n} found. Progress and settings`);
+    b.title = `${f} of ${n} found. Progress and settings`;
+}
+function pickGroup(id) {
+    if (state.group === id && stack.length === 1 && !query) return;
+    state.group = id; query = ''; stack = [{ name: 'home', scroll: 0 }];
+    save(); render(); if (PHONE.matches && snap === 'full') setSnap('half');
+}
+[{ id: 0, title: 'All' }, ...DATA.groups].forEach((g) => $('#seg').append(el('button', { type: 'button', 'data-pill': `g${g.id}`, onclick: () => pickGroup(g.id) }, g.title)));
+$('#hide-found').onclick = () => { state.hideFound = !state.hideFound; changed(); renderBody({ keep: true }); };
+function renderPills() {
+    document.querySelectorAll('#seg button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.pill === `g${state.group}`)));
+    $('#hide-found').setAttribute('aria-pressed', String(state.hideFound));
+    moveLens();
+}
+
+// ---------- Liquid glass ----------
+// A small picture tells the browser, for every pixel, where to look instead. The middle looks straight
+// through; the rim looks inwards, which is how a thick rounded edge bends light.
+const CAN_BEND = /Chrome\//.test(navigator.userAgent);      // only Chrome, Edge and similar can bend a live background
+const defs = document.querySelector('svg defs');
+const svgEl = (tag, attrs) => { const n = document.createElementNS(NS, tag); for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v); return n; };
+const BLEED = 12;      // px the picture extends past the glass, so the edge never reads empty pixels
+function bendMap(w, h, rim, gentle, corner = Infinity) {
+    const W = w + BLEED * 2, H = h + BLEED * 2, c = el('canvas', { width: W, height: H }), x = c.getContext('2d'), img = x.createImageData(W, H), r = Math.min(w / 2, h / 2, corner);
+    for (let j = 0, o = 0; j < H; j++) for (let i = 0; i < W; i++, o += 4) {
+        const px = i + .5 - W / 2, py = j + .5 - H / 2;
+        const qx = Math.max(Math.abs(px) - (w / 2 - r), 0) * Math.sign(px), qy = Math.max(Math.abs(py) - (h / 2 - r), 0) * Math.sign(py);
+        const len = Math.hypot(qx, qy) || 1, t = Math.min(1, Math.max(0, 1 - (r - len) / rim));      // 0 inside, 1 at the very edge
+        const m = gentle ? t * t : (1 - Math.sqrt(1 - .92 * t * t)) / .717;                                           // round-edge curve, eased at the very edge so it stays smooth
+        img.data[o] = 128 - qx / len * m * 127; img.data[o + 1] = 128 - qy / len * m * 127; img.data[o + 2] = 128; img.data[o + 3] = 255;
     }
+    x.putImageData(img, 0, 0);
+    return c.toDataURL();
+}
+function bender(id, { rim, bend, fringe, blur, gentle, corner }) {
+    const f = svgEl('filter', { id, 'color-interpolation-filters': 'sRGB' });
+    const image = svgEl('feImage', { x: -BLEED, y: -BLEED, preserveAspectRatio: 'none', result: 'map' });
+    const soft = svgEl('feGaussianBlur', { in: 'SourceGraphic', stdDeviation: blur, result: 'soft' });
+    const only = { r: '1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0', g: '0 0 0 0 0 0 1 0 0 0 0 0 0 0 0 0 0 0 1 0', b: '0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 1 0' };
+    f.append(image, soft);
+    const plain = !fringe && svgEl('feDisplacementMap', { in: 'soft', in2: 'map', xChannelSelector: 'R', yChannelSelector: 'G', result: 'all' });   // no colour split: one pass is enough
+    const moves = plain ? [(k) => plain.setAttribute('scale', bend * k)] : Object.entries(only).map(([c, values], i) => {        // red, green and blue bend by slightly different amounts
+        const d = svgEl('feDisplacementMap', { in: 'soft', in2: 'map', xChannelSelector: 'R', yChannelSelector: 'G', result: `d${c}` });
+        f.append(d, svgEl('feColorMatrix', { in: `d${c}`, type: 'matrix', values, result: c }));
+        return (k) => d.setAttribute('scale', (bend + (1 - i) * fringe) * k);
+    });
+    f.append(...(plain ? [plain] : [svgEl('feBlend', { in: 'r', in2: 'g', mode: 'screen', result: 'rg' }), svgEl('feBlend', { in: 'rg', in2: 'b', mode: 'screen', result: 'all' })]), svgEl('feColorMatrix', { in: 'all', type: 'saturate', values: 1.35 }));
+    defs.append(f);
+    const size = (w, h) => { image.setAttribute('width', w + BLEED * 2); image.setAttribute('height', h + BLEED * 2); };
+    const strength = (k) => moves.forEach((m) => m(k));
+    strength(1);
+    return { size, strength, shape: (w, h) => { image.setAttribute('href', bendMap(Math.round(w), Math.round(h), rim, gentle, corner)); size(w, h); } };
+}
+const glassy = [...document.querySelectorAll('.g')];
+glassy.forEach((host, i) => {
+    const layer = el('span', { class: 'glass', 'aria-hidden': 'true' });
+    host.prepend(layer);
+    if (!CAN_BEND) return;
+    const b = bender(`glass-${i}`, GLASS);
+    layer.style.backdropFilter = `url(#glass-${i})`;
+    new ResizeObserver(() => { if (host.offsetWidth) b.shape(host.offsetWidth, host.offsetHeight); }).observe(host);
+});
 
-    function saveState() {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify({
-            found: state.found,
-            hidden: [...state.hidden],
-            hideFound: state.hideFound,
-            sidebarClosed: state.sidebarClosed,
-            panelCollapsed: state.panelCollapsed,
-        }));
+const panelEl = $('#panel'), panelGlass = $('#panel-glass'), menuEl = $('#menu'), menuGlass = $('#menu-glass'), PANEL_R = parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--r-panel'));
+if (CAN_BEND) for (const layer of [panelGlass, menuGlass]) {
+    const b = bender(`bend-${layer.id}`, { rim: GLASS.panelRim, bend: GLASS.panelBend, fringe: 0, blur: 0, corner: PANEL_R });
+    layer.style.backdropFilter = `blur(${GLASS.panelBlur}px) url(#bend-${layer.id})`;
+    let first = true, later;
+    new ResizeObserver(() => {                               // stretch at once, redraw the exact shape when resizing stops
+        const w = layer.offsetWidth, h = layer.offsetHeight;
+        if (!w) return;                                      // the menu is closed
+        if (first) { first = false; b.shape(w, h); return; }
+        b.size(w, h); clearTimeout(later); later = setTimeout(() => b.shape(w, h), 120);
+    }).observe(layer);
+}
+
+// ---------- Liquid light ----------
+// One light chases the cursor on a spring. Every glass piece keeps a ring of brightness values around its
+// edge: light pours into the ring near the cursor, spreads along it, and drains away slowly. The glass
+// itself is a soft gel that leans toward the light and swells when pressed.
+const REST_ANGLE = -2.27;                                   // radians: resting edge light comes from the top left
+const HOVERS = matchMedia('(hover: hover)');
+const torch = { x: 0, y: 0, on: false, lit: 0, down: false, press: 0, vpress: 0, raf: 0, last: 0,
+    a: { x: 0, y: 0, vx: 0, vy: 0 },                        // the light itself
+    b: { x: 0, y: 0, vx: 0, vy: 0 } };                      // a heavier second glow that trails behind it
+const clamp01 = (v) => Math.max(0, Math.min(1, v));
+const falloff = (d, reach) => { const e = clamp01(1 - d / reach); return e * e * (3 - 2 * e) / (1 + (d / (reach * .2)) ** 2); };   // smooth, no visible ring where it ends
+
+// Colour of the light. It fades along with the glass
+const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+const tone = { a: null, b: null, k: 0, ta: null, tb: null, tk: 0 };      // two colours and how strong, now and where they're heading
+const toned = (at, share) => tone.a.map((v, i) => Math.round(255 + (v + (tone.b[i] - v) * at - 255) * tone.k * share)).join();      // at: 0 = top left, 1 = bottom right
+function paintGlass() {
+    const v = view(), cat = v.name === 'cat' ? v.cat : v.name === 'detail' ? locById.get(v.id).cat : 0;
+    const [a, b] = cat ? [colorOf(catById.get(cat)), GLASS_SECOND] : GLASS_COLORS[state.group ? groupById.get(state.group).title : 'All'] || GLASS_COLORS.All;
+    const css = document.documentElement.style;
+    if (state.tint) { css.setProperty('--glass-a', a); css.setProperty('--glass-b', b); } else { css.removeProperty('--glass-a'); css.removeProperty('--glass-b'); }
+    document.documentElement.classList.toggle('is-tinted', state.tint);
+    $('#tint').setAttribute('aria-checked', String(state.tint));
+    Object.assign(tone, { ta: rgb(a), tb: rgb(b), tk: +state.tint });
+    if (!tone.a) Object.assign(tone, { a: tone.ta, b: tone.tb, k: tone.tk });
+    stir();
+}
+function fadeTone(dt) {                                     // true while the colour is still changing
+    const go = CALM.matches ? 1 : Math.min(1, dt * 6), near = (a, b) => a.every((v, i) => Math.abs(v - b[i]) < 1);
+    if (near(tone.a, tone.ta) && near(tone.b, tone.tb) && Math.abs(tone.k - tone.tk) < .005) { tone.k = tone.tk; return false; }
+    for (const [now, to] of [['a', 'ta'], ['b', 'tb']]) tone[now] = tone[now].map((v, i) => v + (tone[to][i] - v) * go);
+    tone.k += (tone.tk - tone.k) * go;
+    return true;
+}
+
+function makeShine(parent, { samples, glow, rect, corner = Infinity, fill = GLASS.fillLight, reach = GLASS.fillReach }) {
+    const canvas = el('canvas', { class: 'shine', 'aria-hidden': 'true' });
+    parent.prepend(canvas);
+    return { canvas, ctx: canvas.getContext('2d'), rect, glow, corner, fill, reach, n: samples, edge: new Float32Array(samples * 2), next: new Float32Array(samples * 2),
+        w: 0, h: 0, pts: [], angle: REST_ANGLE, vangle: 0, home: REST_ANGLE, fx: 0, fy: 0, vfx: 0, vfy: 0, dirty: true };
+}
+// Points along the outline, left to right over the top, then right to left underneath, each with the direction it faces
+function outline(g, w, h) {
+    const q = Math.min(h / 2, g.corner), side = h / 2 - q, flat = Math.max(0, w - q * 2), quarter = Math.PI * q / 2, len = (side + quarter) * 2 + flat, top = [];
+    for (let k = 0; k < g.n; k++) {
+        let d = k / (g.n - 1) * len;
+        if (d < side) { top.push([0, h / 2 - d, -1, 0]); continue; }
+        d -= side;
+        if (d < quarter) { const t = d / q; top.push([q - q * Math.cos(t), q - q * Math.sin(t), -Math.cos(t), -Math.sin(t)]); }
+        else if (d <= quarter + flat) top.push([q + d - quarter, 0, 0, -1]);
+        else if (d < quarter * 2 + flat) { const t = (d - quarter - flat) / q; top.push([w - q + q * Math.sin(t), q - q * Math.cos(t), Math.sin(t), -Math.cos(t)]); }
+        else top.push([w, q + d - quarter * 2 - flat, 1, 0]);
     }
+    g.pts = [...top, ...top.map(([x, y, nx, ny]) => [x, h - y, nx, -ny]).reverse()];
+    g.step = len / (g.n - 1); g.w = w; g.h = h; g.q = q; g.dirty = true;
+    const dpr = Math.min(devicePixelRatio || 1, g.corner < Infinity ? 2 : 3);
+    g.canvas.width = Math.round(w * dpr); g.canvas.height = Math.round(h * dpr);
+    g.sx = g.canvas.width / w; g.sy = g.canvas.height / h;
+}
+const shines = glassy.map((host) => {
+    const g = makeShine(host.querySelector('.glass'), { samples: host.id === 'seg' ? 100 : 40, glow: true, rect: () => g.box });
+    g.host = host; g.box = { l: 0, t: 0, w: 0, h: 0 };
+    return g;
+});
+// Positions are measured without the lean, so the glass can't chase its own movement
+function measure() {
+    for (const g of shines) {
+        if (!g.host) continue;
+        const up = g.host.offsetParent?.getBoundingClientRect();
+        g.box = { l: g.host.offsetLeft + (up?.left || 0), t: g.host.offsetTop + (up?.top || 0), w: g.host.offsetWidth, h: g.host.offsetHeight };
+        g.dirty = true;
+    }
+    stir();
+}
+// The list panel and the menu: same light, but they don't lean, so the text you're reading holds still
+for (const [host, layer] of [[panelEl, panelGlass], [menuEl, menuGlass]]) {
+    const g = makeShine(layer, { samples: 150, glow: true, corner: PANEL_R, fill: GLASS.panelFill, reach: GLASS.panelReach, rect: () => {
+        if (g.seen !== torch.last) { const b = host.getBoundingClientRect(); g.seen = torch.last; g.box = { l: b.left, t: b.top, w: layer.offsetWidth, h: layer.offsetHeight }; }     // measured once per frame
+        return g.box;
+    } });
+    shines.push(g);
+}
+const sizes = new ResizeObserver(measure);
+sizes.observe(panelGlass); sizes.observe(menuGlass);
+glassy.forEach((host) => sizes.observe(host));
+addEventListener('resize', measure);
 
-    const isFound = (id) => !!state.found[id];
-    const foundIn = (catId) => locsByCat.get(catId).filter((l) => isFound(l.id)).length;
+function chase(o, x, y, k, c, dt) {
+    o.vx += ((x - o.x) * k - o.vx * c) * dt; o.x += o.vx * dt;
+    o.vy += ((y - o.y) * k - o.vy * c) * dt; o.y += o.vy * dt;
+}
+// Moves one piece of glass forward in time. Returns true while something is still moving.
+function flowGlass(g, dt) {
+    const box = g.rect();
+    if (box.w < 2) return false;
+    if (Math.abs(box.w - g.w) > .5 || box.h !== g.h) outline(g, box.w, box.h);
+    const calm = CALM.matches, L = torch.a, lx = L.x - box.l - g.fx, ly = L.y - box.t - g.fy, q = g.q;
+    // nearest point inside the rounded corners, for distance and pull direction
+    const cx = Math.max(q, Math.min(g.w - q, lx)), cy = Math.max(q, Math.min(g.h - q, ly)), dx = lx - cx, dy = ly - cy, dist = Math.hypot(dx, dy) || .001, gap = Math.max(0, dist - q);
+    const near = torch.lit > .004 && gap < GLASS.rimReach;
+    let busy = false;
 
-    // ---------- Helpers ----------
-    const $ = (sel) => document.querySelector(sel);
-    function el(tag, attrs = {}, ...kids) {
-        const n = document.createElement(tag);
-        for (const [k, v] of Object.entries(attrs)) {
-            if (k === 'class') n.className = v;
-            else if (k === 'style') n.style.cssText = v;
-            else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
-            else if (v !== false && v != null) n.setAttribute(k, v === true ? '' : v);
+    // resting light swings round to face the cursor
+    const goal = near ? Math.atan2(ly - g.h / 2, lx - g.w / 2) : g.home, turn = Math.atan2(Math.sin(goal - g.angle), Math.cos(goal - g.angle));
+    if (calm) { g.angle = g.home; g.vangle = 0; } else { g.vangle += (turn * 45 - g.vangle * 9) * dt; g.angle += g.vangle * dt; if (Math.abs(turn) > .01 || Math.abs(g.vangle) > .02) busy = true; }
+
+    // pour, spread, drain
+    const u = g.edge, v = g.next, m = u.length, mix = Math.min(.45, GLASS.flow * dt / (g.step * g.step)), reach = GLASS.rimReach * (1 + .35 * torch.press);
+    let most = 0;
+    for (let i = 0; i < m; i++) {
+        let want = 0;
+        if (near) {
+            const [px, py, nx, ny] = g.pts[i], ex = lx - px, ey = ly - py, d = Math.hypot(ex, ey), facing = (ex * nx + ey * ny) / Math.hypot(d, 18);   // 18 px = height of the light above the glass
+            want = torch.lit * clamp01(falloff(d, reach) * (.7 + .25 * facing) * (1 + .2 * torch.press));
         }
-        kids.flat().forEach((c) => c != null && n.append(c));
-        return n;
+        const to = calm ? want : u[i] + (want - u[i]) * Math.min(1, (want > u[i] ? GLASS.rise : GLASS.drain) * dt);
+        v[i] = calm ? to : to + mix * (u[(i + 1) % m] + u[(i + m - 1) % m] - 2 * u[i]);
+        most = Math.max(most, Math.abs(v[i] - u[i]));
     }
+    g.edge = v; g.next = u;
+    if (most > .0015) busy = true;
 
-    function glyph(cat) {
-        const s = ATLAS.sprites[cat.glyph];
-        const k = GLYPH_PX / (s.width);          // atlas px -> on-screen px
-        const [aw, ah] = [480, 552];             // atlas sheet size
-        return el('span', {
-            class: 'glyph',
-            'aria-hidden': 'true',
-            style: `background-size:${aw * k}px ${ah * k}px;background-position:${-s.x * k}px ${-s.y * k}px`,
-        });
+    // gel: lean toward the light, swell when pressed
+    if (g.host) {
+        const pull = calm ? 0 : torch.lit * clamp01(1 - gap / GLASS.flexReach) ** 2 * GLASS.flex * Math.min(1, dist / q);
+        const tx = dx / dist * pull, ty = dy / dist * pull;
+        g.vfx += ((tx - g.fx) * GLASS.flexSpring - g.vfx * GLASS.flexDamp) * dt; g.fx += g.vfx * dt;
+        g.vfy += ((ty - g.fy) * GLASS.flexSpring - g.vfy * GLASS.flexDamp) * dt; g.fy += g.vfy * dt;
+        const moving = Math.abs(tx - g.fx) + Math.abs(ty - g.fy) > .02 || Math.abs(g.vfx) + Math.abs(g.vfy) > .3;
+        if (!moving) { g.fx = tx; g.fy = ty; g.vfx = g.vfy = 0; } else busy = true;
+        const swell = calm || gap > 0 ? 0 : torch.press * 3, odd = .6 * (Math.abs(g.fx) - Math.abs(g.fy));       // px: bigger when pressed; longer one way, thinner the other
+        g.host.style.transform = Math.abs(g.fx) + Math.abs(g.fy) + Math.abs(swell) < .02 ? '' : `translate(${g.fx.toFixed(2)}px, ${g.fy.toFixed(2)}px) scale(${(1 + (swell + odd) / g.w).toFixed(4)}, ${(1 + (swell - odd) / g.h).toFixed(4)})`;
     }
-
-    let toastTimer;
-    function toast(msg) {
-        const t = $('#toast');
-        t.textContent = msg;
-        t.classList.add('is-on');
-        clearTimeout(toastTimer);
-        toastTimer = setTimeout(() => t.classList.remove('is-on'), TOAST_MS);
+    g.near = near;
+    return busy;
+}
+function blob(c, x, y, o, reach, light, color) {                   // soft round glow that stretches the way it's moving
+    if (light < .004) return;
+    const speed = CALM.matches ? 0 : Math.min(1, Math.hypot(o.vx, o.vy) / 1800) * .7;
+    c.save(); c.translate(x, y); c.rotate(Math.atan2(o.vy, o.vx)); c.scale(1 + speed, 1 / (1 + speed * .5));
+    const f = c.createRadialGradient(0, 0, 0, 0, 0, reach);
+    for (let i = 0; i <= 10; i++) f.addColorStop(i / 10, `rgba(${color},${(light * falloff(i / 10 * reach, reach)).toFixed(4)})`);
+    c.fillStyle = f; c.fillRect(-reach, -reach, reach * 2, reach * 2); c.restore();
+}
+const BLOOM = 9;                                            // px: softness of the glow along the edge
+function drawGlass(g) {
+    const box = g.rect(), c = g.ctx, { w, h, n, q } = g;
+    if (box.w < 2 || !g.pts.length) return;
+    c.setTransform(g.sx, 0, 0, g.sy, 0, 0); c.clearRect(0, 0, w, h);
+    if (g.glow && g.near) {
+        const spread = g.reach * (1 + .9 * torch.press), k = torch.lit * g.fill * (1 + .3 * torch.press);   // a press sends the glow further, into its neighbours too
+        for (const [o, size, share] of [[torch.a, .8, .62], [torch.b, 1.15, .45]]) blob(c, o.x - box.l - g.fx, o.y - box.t - g.fy, o, spread * size, k * share, toned(clamp01((o.x - box.l) / w * .5 + (o.y - box.t) / h * .5), GLASS.fillColor));
     }
-
-    // ---------- Map ----------
-    const cfg = DATA.map;
-    const map = new maplibregl.Map({
-        container: 'map',
-        style: {
-            version: 8,
-            sources: {
-                tiles: {
-                    type: 'raster',
-                    tiles: [cfg.tiles],
-                    tileSize: 256,
-                    minzoom: cfg.minZoom,
-                    maxzoom: cfg.maxZoom,
-                    bounds: [-1.40625, 0, 0, 1.40619],   // the single z8 tile MapGenie serves
-                },
-            },
-            layers: [
-                { id: 'bg', type: 'background', paint: { 'background-color': '#070909' } },
-                { id: 'tiles', type: 'raster', source: 'tiles' },
-            ],
-        },
-        center: cfg.center,
-        zoom: cfg.startZoom,
-        minZoom: 10,
-        maxZoom: 17,                       // 16–17 overzoom the z15 tiles
-        maxBounds: [[-1.75, -0.35], [0.35, 1.75]],
-        renderWorldCopies: false,
-        dragRotate: false,
-        pitchWithRotate: false,
-        touchPitch: false,
-        attributionControl: { compact: true, customAttribution: 'Map &amp; data © <a href="https://mapgenie.io" target="_blank" rel="noopener">MapGenie</a>' },
-    });
-    window.laNoireMap = map;               // handy for poking at it from DevTools
-    map.touchZoomRotate.disableRotation();
-    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
-
-    function featureCollection() {
-        return {
-            type: 'FeatureCollection',
-            features: DATA.locations.map((l) => ({
-                type: 'Feature',
-                id: l.id,
-                geometry: { type: 'Point', coordinates: [l.lng, l.lat] },
-                properties: {
-                    id: l.id,
-                    cat: l.cat,
-                    icon: catById.get(l.cat).marker,
-                    found: isFound(l.id),
-                },
-            })),
-        };
-    }
-
-    function markerFilter() {
-        const visible = allCatIds.filter((id) => !state.hidden.has(id));
-        const f = ['all', ['in', ['get', 'cat'], ['literal', visible]]];
-        if (state.hideFound) f.push(['!', ['get', 'found']]);
-        return f;
-    }
-
-    function loadAtlasImages() {
-        return new Promise((resolve, reject) => {
-            const img = new Image();
-            img.onload = () => {
-                const c = document.createElement('canvas');
-                c.width = img.width; c.height = img.height;
-                const ctx = c.getContext('2d');
-                ctx.drawImage(img, 0, 0);
-                for (const [name, s] of Object.entries(ATLAS.sprites)) {
-                    if (!name.startsWith('m.')) continue;
-                    map.addImage(name, ctx.getImageData(s.x, s.y, s.width, s.height), { pixelRatio: s.pixelRatio });
-                }
-                resolve();
-            };
-            img.onerror = reject;
-            img.src = ATLAS.png;
-        });
-    }
-
-    map.on('load', async () => {
-        await loadAtlasImages();
-        map.addSource('locations', { type: 'geojson', data: featureCollection() });
-        map.addLayer({
-            id: 'markers',
-            type: 'symbol',
-            source: 'locations',
-            filter: markerFilter(),
-            layout: {
-                'icon-image': ['get', 'icon'],
-                'icon-anchor': 'bottom',
-                'icon-size': MARKER_SIZE,
-                'icon-allow-overlap': true,
-                'icon-ignore-placement': true,
-                'symbol-sort-key': ['case', ['get', 'found'], 0, 1],   // unfound pins drawn on top
-            },
-            paint: {
-                'icon-opacity': ['case', ['get', 'found'], FOUND_MARKER_OPACITY, 1],
-            },
-        });
-
-        map.on('click', 'markers', (e) => openPopup(e.features[0].properties.id));
-        map.on('mouseenter', 'markers', () => { map.getCanvas().style.cursor = 'pointer'; });
-        map.on('mouseleave', 'markers', () => { map.getCanvas().style.cursor = ''; });
-
-        // Deep link: ?locationIds=123
-        const deep = new URLSearchParams(location.search).get('locationIds');
-        if (deep) focusLocation(+deep.split(',')[0], { animate: false });
-    });
-
-    function refreshMarkers() {
-        const src = map.getSource('locations');
-        if (src) src.setData(featureCollection());
-        if (map.getLayer('markers')) map.setFilter('markers', markerFilter());
-    }
-
-    // ---------- Popup ----------
-    const pinH = 44 * MARKER_SIZE;
-    const popup = new maplibregl.Popup({
-        className: 'mg-popup',
-        maxWidth: 'none',
-        focusAfterOpen: false,
-        offset: {
-            top: [0, 0], 'top-left': [0, 0], 'top-right': [0, 0],
-            bottom: [0, -pinH - 4], 'bottom-left': [0, -pinH - 4], 'bottom-right': [0, -pinH - 4],
-            left: [12, -pinH / 2], right: [-12, -pinH / 2],
-        },
-    });
-    let popupId = null;
-    popup.on('close', () => { popupId = null; });
-
-    function renderMarkdown(src) {
-        // Rewrite MapGenie cross-links (…?locationIds=123) into in-app jumps.
-        const html = md.render(src || '');
-        const wrap = el('div', { class: 'info__desc' });
-        wrap.innerHTML = html;
-        wrap.querySelectorAll('a').forEach((a) => {
-            const m = /[?&]locationIds=(\d+)/.exec(a.getAttribute('href') || '');
-            if (m && locById.has(+m[1])) {
-                a.href = `?locationIds=${m[1]}`;
-                a.addEventListener('click', (e) => { e.preventDefault(); focusLocation(+m[1]); });
-            } else {
-                a.target = '_blank';
-                a.rel = 'noopener noreferrer';
+    const ax = Math.cos(g.angle), ay = Math.sin(g.angle), rest = HOVERS.matches ? GLASS.rimRest : Math.max(GLASS.rimRest, .75);    // no cursor on touch screens, so a brighter edge there
+    const light = (i) => {                                   // [crisp edge, soft bloom] brightness at one point of the outline
+        const [x, y, nx, ny] = g.pts[i];
+        const side = .5 * (nx * ax + ny * ay) + .5 * ((x - w / 2) / (w / 2) * ax + (y - h / 2) / (h / 2) * ay) / 1.3;     // which way this bit of edge faces
+        const still = .07 + rest * clamp01(side) ** 1.6 + rest * .45 * clamp01(-side) ** 2, glow = clamp01(g.edge[i]) * GLASS.rimLight;
+        const color = toned((x / w + y / h) / 2, GLASS.rimColor * (1 - .45 * glow));      // whiter right next to the light
+        return [clamp01(still + glow * (1 - still)), glow * .6].map((v) => `rgba(${color},${v.toFixed(3)})`);
+    };
+    const trace = (line, halo, path) => {
+        for (const [style, wide] of [[halo, 3.5], [line, 1.3]]) {      // a soft bloom, then the crisp edge; px
+            c.save();
+            if (style === halo) {                            // keep only the blurred shadow: the stroke itself is moved out of view first
+                const away = g.canvas.width * 2;
+                c.shadowColor = `rgb(${toned(.3, GLASS.rimColor)})`; c.shadowBlur = BLOOM * g.sx; c.shadowOffsetX = away; c.translate(-away / g.sx, 0);
             }
-        });
-        return wrap;
+            c.beginPath(); path(wide / 2);
+            c.strokeStyle = style; c.lineWidth = wide; c.stroke();
+            c.restore();
+        }
+    };
+    if (g.corner < Infinity) {                               // tall panel: colours run around its centre like a clock hand
+        const line = c.createConicGradient(Math.PI, w / 2, h / 2), halo = c.createConicGradient(Math.PI, w / 2, h / 2);
+        for (let i = 0; i < n * 2; i++) {
+            const [x, y] = g.pts[i], at = (Math.atan2(y - h / 2, x - w / 2) / (Math.PI * 2) + 1.5) % 1, stop = i >= n && at < .25 ? 1 : at, [a, b] = light(i);
+            line.addColorStop(stop, a); halo.addColorStop(stop, b);
+        }
+        trace(line, halo, (e) => c.roundRect(e, e, w - e * 2, h - e * 2, q - e));
+        return;
     }
-
-    // e.g. "L.A. Noire Gun Crazy gold film reel location"
-    function guideQuery(loc, { wiki = false } = {}) {
-        const cat = catById.get(loc.cat);
-        if (wiki) return loc.title;                       // wiki search works best on the bare name
-        return `L.A. Noire ${loc.title} ${GUIDE_SUFFIX[cat.title] || cat.title}`;
-    }
-
-    function guideLinks(loc) {
-        return el('div', { class: 'info__guides' },
-            el('span', { class: 'info__guides-label' }, 'Guide'),
-            GUIDE_SITES.map((s) => el('a', {
-                href: s.url.replace('{q}', encodeURIComponent(guideQuery(loc, s))),
-                target: '_blank',
-                rel: 'noopener noreferrer',
-                title: `Search ${s.label} for "${guideQuery(loc, s)}"`,
-            }, s.label)));
-    }
-
-    function popupContent(loc) {
-        const cat = catById.get(loc.cat);
-        const check = el('input', { type: 'checkbox', checked: isFound(loc.id) });
-        check.addEventListener('change', () => setFound(loc.id, check.checked));
-
-        return el('div', { class: 'info' },
-            el('div', { class: 'info__cat' }, glyph(cat), cat.title),
-            el('h2', { class: 'info__title' }, loc.title),
-            loc.desc ? renderMarkdown(loc.desc) : null,
-            loc.media.length ? el('div', { class: 'info__media' },
-                loc.media.map((src) => el('img', { src, alt: loc.title, loading: 'lazy', onclick: () => lightbox(src) }))) : null,
-            guideLinks(loc),
-            el('div', { class: 'info__footer' },
-                el('label', {}, check, 'Found'),
-                el('button', { type: 'button', onclick: () => copyLink(loc.id) }, 'Copy link'),
-            ),
-        );
-    }
-
-    function openPopup(id) {
-        const loc = locById.get(id);
-        if (!loc) return;
-        popupId = id;
-        popup.setLngLat([loc.lng, loc.lat]).setDOMContent(popupContent(loc)).addTo(map);
-        if (window.innerWidth < MOBILE_BREAKPOINT && !state.sidebarClosed) setSidebar(false);
-        keepPopupOnScreen();
-        // images change the popup's height once they load
-        popup.getElement().querySelectorAll('img').forEach((img) => img.addEventListener('load', keepPopupOnScreen, { once: true }));
-    }
-
-    // Pan just enough that the whole popup sits inside the map view.
-    function keepPopupOnScreen() {
-        requestAnimationFrame(() => {
-            const node = popup.getElement();
-            if (!node || !popup.isOpen()) return;
-            const r = node.getBoundingClientRect();
-            const v = map.getContainer().getBoundingClientRect();
-            const pad = POPUP_PADDING;
-            let dx = 0, dy = 0;
-            if (r.top < v.top + pad) dy = r.top - v.top - pad;
-            else if (r.bottom > v.bottom - pad) dy = r.bottom - v.bottom + pad;
-            if (r.left < v.left + pad) dx = r.left - v.left - pad;
-            else if (r.right > v.right - pad) dx = r.right - v.right + pad;
-            if (dx || dy) map.panBy([dx, dy], { duration: 300 });
+    for (const under of [false, true]) {                     // pill: top half, then bottom half
+        const line = c.createLinearGradient(0, 0, w, 0), halo = c.createLinearGradient(0, 0, w, 0);
+        for (let k = 0; k < n; k++) {
+            const i = under ? n * 2 - 1 - k : k, at = clamp01(g.pts[i][0] / w), [a, b] = light(i);
+            line.addColorStop(at, a); halo.addColorStop(at, b);
+        }
+        trace(line, halo, (e) => {
+            const rr = q - e;
+            if (under) { c.arc(w - q, q, rr, 0, Math.PI / 2); c.arc(q, q, rr, Math.PI / 2, Math.PI); } else { c.arc(q, q, rr, Math.PI, Math.PI * 1.5); c.arc(w - q, q, rr, Math.PI * 1.5, Math.PI * 2); }
         });
     }
-
-    function focusLocation(id, { animate = true } = {}) {
-        const loc = locById.get(id);
-        if (!loc) return;
-        if (state.hidden.has(loc.cat)) { state.hidden.delete(loc.cat); afterChange(); }
-        const opts = { center: [loc.lng, loc.lat], zoom: Math.max(map.getZoom(), FOCUS_ZOOM) };
-        if (animate) {
-            map.once('moveend', () => openPopup(id));
-            map.flyTo({ ...opts, duration: FLY_DURATION });
-        } else {
-            map.jumpTo(opts);
-            openPopup(id);
-        }
+}
+function flowLight(now) {
+    const time = Math.min((now - torch.last) / 1000, .034) || .016, steps = 3, dt = time / steps; torch.last = now;
+    const busy = new Set(), fadingTone = fadeTone(time);
+    if (fadingTone) shines.forEach((g) => { g.dirty = true; });
+    for (let i = 0; i < steps; i++) {
+        torch.lit += ((torch.on ? 1 : 0) - torch.lit) * Math.min(1, dt * (torch.on ? 12 : 5));
+        torch.vpress += (((torch.down ? 1 : 0) - torch.press) * 210 - torch.vpress * 15) * dt; torch.press = Math.max(-.3, torch.press + torch.vpress * dt);
+        if (CALM.matches) for (const o of [torch.a, torch.b]) Object.assign(o, { x: torch.x, y: torch.y, vx: 0, vy: 0 });
+        else { chase(torch.a, torch.x, torch.y, GLASS.chase, GLASS.chaseDamp, dt); chase(torch.b, torch.a.x, torch.a.y, GLASS.chase * .5, GLASS.chaseDamp * .85, dt); }
+        for (const g of shines) if (flowGlass(g, dt)) busy.add(g);
     }
+    const late = Math.abs(torch.x - torch.b.x) + Math.abs(torch.y - torch.b.y) > .3 || Math.hypot(torch.b.vx, torch.b.vy) > 3;
+    const fading = Math.abs((torch.on ? 1 : 0) - torch.lit) > .004 || Math.abs((torch.down ? 1 : 0) - torch.press) > .004 || Math.abs(torch.vpress) > .02;
+    for (const g of shines) if (busy.has(g) || g.dirty || g.near && (late || fading) || g.wasNear !== g.near) { drawGlass(g); g.dirty = false; g.wasNear = g.near; }
+    torch.raf = busy.size || late || fading || fadingTone ? requestAnimationFrame(flowLight) : 0;       // sleeps when everything is still
+}
+function stir() { if (!torch.raf) { torch.last = performance.now(); torch.raf = requestAnimationFrame(flowLight); } }
+function aim(e) {
+    torch.x = e.clientX; torch.y = e.clientY;
+    if (torch.lit < .03) for (const o of [torch.a, torch.b]) Object.assign(o, { x: torch.x, y: torch.y, vx: 0, vy: 0 });     // light was off: start here, don't fly in
+    torch.on = true; stir();
+}
+addEventListener('pointermove', aim);
+addEventListener('pointerdown', (e) => { torch.down = !!e.target.closest?.('.g, .panel button'); aim(e); });
+for (const t of ['pointerup', 'pointercancel']) addEventListener(t, (e) => { torch.down = false; if (e.pointerType === 'touch') torch.on = false; stir(); });
+document.documentElement.addEventListener('pointerleave', () => { torch.on = torch.down = false; stir(); });
+map.on('move', () => {                                      // touch screens: the resting light shifts as the map moves
+    if (CALM.matches || HOVERS.matches) return;
+    const c = map.getCenter(), k = 2 ** map.getZoom() * .012;
+    shines.forEach((g) => { g.home = REST_ANGLE + Math.sin((c.lng + c.lat) * k); });
+    stir();
+});
 
-    function copyLink(id) {
-        const url = `${location.origin}${location.pathname}?locationIds=${id}`;
-        (navigator.clipboard?.writeText(url) ?? Promise.reject())
-            .then(() => toast('Link copied'))
-            .catch(() => prompt('Copy this link:', url));
+// The selection lens: a spring slides it, speed stretches it, movement lifts it into clear glass
+const seg = $('#seg'), lensEl = $('#lens'), lensFill = $('#lens-fill');
+const lens = { x: 0, w: 0, vx: 0, vw: 0, lift: 0, tx: 0, tw: 0, ready: false, held: false, raf: 0, last: 0 };
+{   // the lens catches the same light on its own edge
+    const bar = shines.find((g) => g.host === seg);
+    shines.push(makeShine(lensEl, { samples: 40, glow: false, rect: () => ({ l: bar.box.l + bar.fx + lens.x, t: bar.box.t + bar.fy + 4, w: lens.w, h: bar.box.h - 8 }) }));
+}
+const lensGlass = CAN_BEND ? bender('glass-lens', { rim: GLASS.lensRim, bend: GLASS.lensBend, fringe: GLASS.lensFringe, blur: 0, gentle: true }) : null;
+if (lensGlass) lensEl.style.backdropFilter = 'url(#glass-lens)';
+function drawLens() {
+    const pull = CALM.matches ? 0 : Math.min(Math.abs(lens.vx) / 5000, 1) * GLASS.stretch, up = CALM.matches ? 0 : lens.lift;
+    lensEl.style.width = `${lens.w}px`;
+    lensEl.style.transform = `translateX(${lens.x}px) scale(${1 + pull + up * GLASS.lift * .5}, ${1 - pull * .5 + up * GLASS.lift})`;
+    lensEl.style.setProperty('--lift', up.toFixed(3));
+    lensFill.style.cssText = `width:${lensEl.style.width};transform:${lensEl.style.transform};--lift:${up.toFixed(3)}`;
+    seg.classList.toggle('is-loose', lens.held || lens.lift > .35);      // the label turns black once the lens has nearly landed
+    stir();
+    lensGlass?.size(lens.w, lensEl.offsetHeight);
+    lensGlass?.strength(up);          // flat at rest, so the selected label stays crisp
+}
+function stepLens(now) {
+    const dt = Math.min((now - lens.last) / 1000, .032) || .016; lens.last = now;
+    const damping = CALM.matches ? 2 * Math.sqrt(GLASS.stiffness) : GLASS.damping;      // reduced motion: plain slide, no wobble
+    for (let i = 0; i < 4; i++) {                                                         // 4 small steps keep the spring stable
+        const h = dt / 4;
+        lens.vx += ((lens.tx - lens.x) * GLASS.stiffness - lens.vx * damping) * h; lens.x += lens.vx * h;
+        lens.vw += ((lens.tw - lens.w) * GLASS.stiffness - lens.vw * damping) * h; lens.w += lens.vw * h;
     }
+    const far = Math.abs(lens.tx - lens.x) + Math.abs(lens.tw - lens.w), moving = lens.held || far > 6 || Math.abs(lens.vx) > 60;
+    lens.lift += ((moving ? 1 : 0) - lens.lift) * Math.min(1, dt * (moving ? 22 : 9));    // rises fast, settles slowly
+    const rest = !lens.held && far < .2 && Math.abs(lens.vx) < 4 && lens.lift < .01;
+    if (rest) Object.assign(lens, { x: lens.tx, w: lens.tw, vx: 0, vw: 0, lift: 0 });
+    drawLens();
+    lens.raf = rest ? 0 : requestAnimationFrame(stepLens);
+}
+function wake() { if (!lens.raf) { lens.last = performance.now(); lens.raf = requestAnimationFrame(stepLens); } }
+function moveLens({ jump = false } = {}) {
+    const b = seg.querySelector('[aria-pressed="true"]');
+    if (!b || !b.offsetWidth || !lens.tw && !lens.ready && !jump) return;
+    const same = lens.tw === b.offsetWidth;
+    lens.tx = b.offsetLeft; lens.tw = b.offsetWidth;
+    if (!same) lensGlass?.shape(lens.tw, lensEl.offsetHeight);
+    if (jump) { Object.assign(lens, { x: lens.tx, w: lens.tw, vx: 0, vw: 0, lift: 0, ready: true }); drawLens(); } else wake();
+}
+// Runs at the start, on resize, and when the font arrives and changes the label widths
+const watch = new ResizeObserver(() => { if (!lens.held) moveLens({ jump: true }); });
+[seg, ...seg.querySelectorAll('button')].forEach((n) => watch.observe(n));
 
-    function lightbox(src) {
-        const box = el('div', { class: 'lightbox', onclick: () => box.remove() }, el('img', { src, alt: '' }));
-        document.body.append(box);
-    }
-
-    // ---------- Found / visibility ----------
-    function setFound(id, on) {
-        if (on) state.found[id] = true; else delete state.found[id];
-        afterChange();
-        toast(on ? 'Marked as found' : 'Marked as not found');
-        if (on && state.hideFound && popupId === id) popup.remove();
-    }
-
-    function afterChange() {
-        saveState();
-        refreshMarkers();
-        renderCategories();
-        renderTracker();
-        if ($('#search-input').value.trim()) runSearch();
-    }
-
-    // ---------- Sidebar ----------
-    function renderCategories() {
-        const root = $('#categories');
-        root.replaceChildren(...DATA.groups.map((g) =>
-            el('section', { class: 'group' },
-                el('h3', { class: 'group__title' }, g.title),
-                el('div', { class: 'group__grid' }, g.categories.map((cid) => {
-                    const cat = catById.get(cid);
-                    const total = locsByCat.get(cid).length;
-                    const found = foundIn(cid);
-                    const hidden = state.hidden.has(cid);
-                    return el('button', {
-                        type: 'button',
-                        class: `cat${hidden ? ' is-hidden' : ''}${found === total ? ' is-complete' : ''}`,
-                        'aria-pressed': String(!hidden),
-                        title: `${cat.title}: ${found}/${total} found — click to ${hidden ? 'show' : 'hide'}`,
-                        onclick: () => {
-                            hidden ? state.hidden.delete(cid) : state.hidden.add(cid);
-                            afterChange();
-                        },
-                    }, glyph(cat), el('span', { class: 'cat__name' }, cat.title),
-                    el('span', { class: 'cat__count' }, found ? `${found}/${total}` : String(total)));
-                })),
-            )));
-    }
-
-    function setSidebar(open) {
-        state.sidebarClosed = !open;
-        document.body.classList.toggle('sidebar-closed', !open);
-        $('#sidebar-toggle').setAttribute('aria-expanded', String(open));
-        saveState();
-        // keep the map canvas sized to its (animated) container
-        setTimeout(() => map.resize(), 300);
-    }
-
-    $('#sidebar-toggle').addEventListener('click', () => setSidebar(state.sidebarClosed));
-    $('#show-all').addEventListener('click', () => { state.hidden.clear(); afterChange(); });
-    $('#hide-all').addEventListener('click', () => { allCatIds.forEach((id) => state.hidden.add(id)); afterChange(); popup.remove(); });
-
-    // ---------- Search ----------
-    const norm = (s) => (s || '').toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
-    const searchIndex = DATA.locations.map((l) => ({
-        loc: l,
-        title: norm(l.title),
-        text: norm(`${l.desc} ${catById.get(l.cat).title}`),
-    }));
-
-    function runSearch() {
-        const q = norm($('#search-input').value.trim());
-        const list = $('#search-results');
-        if (!q) { list.hidden = true; list.replaceChildren(); return; }
-        const hits = searchIndex
-            .map((s) => ({ ...s, score: s.title.startsWith(q) ? 0 : s.title.includes(q) ? 1 : s.text.includes(q) ? 2 : -1 }))
-            .filter((s) => s.score >= 0)
-            .sort((a, b) => a.score - b.score || a.title.localeCompare(b.title))
-            .slice(0, MAX_SEARCH_RESULTS);
-        list.hidden = false;
-        if (!hits.length) {
-            list.replaceChildren(el('li', { class: 'search-results__empty' }, 'No results'));
-            return;
-        }
-        list.replaceChildren(...hits.map(({ loc }) => {
-            const cat = catById.get(loc.cat);
-            return el('li', {}, el('button', {
-                type: 'button',
-                class: isFound(loc.id) ? 'is-found' : '',
-                onclick: () => focusLocation(loc.id),
-            }, glyph(cat), el('span', {}, loc.title), el('small', {}, isFound(loc.id) ? '✓ ' + cat.title : cat.title)));
-        }));
-    }
-
-    $('#search-input').addEventListener('input', runSearch);
-    $('#search-form').addEventListener('submit', (e) => {
-        e.preventDefault();
-        runSearch();
-        const first = $('#search-results button');
-        if (first) first.click();
+// Slide a finger or the mouse along the bar to drag the lens; letting go picks what's under it
+{
+    let d = null, dragged = false;
+    const under = (x) => [...seg.querySelectorAll('button')].reduce((a, b) => { const m = (n) => { const q = n.getBoundingClientRect(); return Math.abs(q.left + q.width / 2 - x); }; return m(b) < m(a) ? b : a; });
+    seg.addEventListener('pointerdown', (e) => { dragged = false; if (e.isPrimary && e.button === 0) d = { x: e.clientX, on: false }; });
+    addEventListener('pointermove', (e) => {
+        if (!d || !d.on && Math.abs(e.clientX - d.x) < 6) return;         // 6 px before a press counts as a drag
+        d.on = dragged = lens.held = true;
+        const box = seg.getBoundingClientRect(), b = under(e.clientX);
+        lens.tw = b.offsetWidth;
+        lens.tx = Math.max(3, Math.min(seg.offsetWidth - lens.tw - 3, (e.clientX - box.left) * seg.offsetWidth / box.width - lens.tw / 2));
+        wake();
     });
+    const drop = (e) => {
+        if (!d) return;
+        const on = d.on; d = null; lens.held = false;
+        if (!on) return;
+        if (e.type === 'pointerup') pickGroup(+under(e.clientX).dataset.pill.slice(1));
+        lens.tw = 0; lens.ready = true; moveLens();
+    };
+    addEventListener('pointerup', drop); addEventListener('pointercancel', drop);
+    seg.addEventListener('click', (e) => { if (dragged) { e.preventDefault(); e.stopPropagation(); dragged = false; } }, true);
+}
 
-    // ---------- Progress panel ----------
-    function renderTracker() {
-        const total = DATA.locations.length;
-        const found = DATA.locations.filter((l) => isFound(l.id)).length;
-        $('#total-count').textContent = `${found} / ${total}`;
-        $('#total-bar').style.width = `${(found / total) * 100}%`;
-        $('#hide-found').checked = state.hideFound;
+// ---------- Panel ----------
+function go(v) { view().scroll = $('#body').scrollTop; stack.push({ scroll: 0, ...v }); render(); if (PHONE.matches && snap === 'peek') setSnap('half'); }
+function back() { if (stack.length < 2) return; stack.pop(); render(); $('#body').scrollTop = view().scroll; }
+function openDetail(id, { fromMap = false } = {}) {
+    const loc = locById.get(id);
+    if (view().name === 'detail') { view().id = id; view().scroll = 0; render(); } else go({ name: 'detail', id });
+    if (state.closed && !PHONE.matches) setClosed(false);
+    if (PHONE.matches) setSnap('half');
+    if (!fromMap) return flyTo(loc);
+    const p = map.project([loc.lng, loc.lat]), c = pad();                 // only move the map if the pin is covered
+    if (p.x < c.left + 30 || p.x > innerWidth - 40 || p.y < c.top + 50 || p.y > innerHeight - c.bottom - 10) flyTo(loc, map.getZoom());
+}
+function render() { paintGlass(); renderPills(); renderTotal(); renderHead(true); renderBody(); renderFoot(); refreshPins(); }
 
-        $('#tracker').replaceChildren(...DATA.groups.flatMap((g) => g.categories).map((cid) => {
-            const cat = catById.get(cid);
-            const n = locsByCat.get(cid).length;
-            const f = foundIn(cid);
-            return el('li', { class: f === n ? 'is-complete' : '' },
-                glyph(cat),
-                el('span', {}, cat.title),
-                el('span', { class: 'tracker__count' }, `${f}/${n}`),
-                el('span'),
-                el('span', { class: 'tracker__bar' }, el('i', { style: `width:${(f / n) * 100}%` })));
-        }));
+function renderHead(full = false) {
+    const v = view(), head = $('#head');
+    const collapse = () => roundBtn('side', 'Hide the list', () => setClosed(true), 'collapse');
+    const handle = () => el('button', { type: 'button', class: 'handle', 'aria-label': 'Resize the list', onclick: () => setSnap(snap === 'half' ? 'full' : 'half') });
+    let title;
+    if (v.name === 'home') {
+        const list = DATA.locations.filter((l) => !state.group || catById.get(l.cat).group === state.group);
+        title = `${countFound(list)} of ${list.length} ${state.group ? `${groupById.get(state.group).title.toLowerCase()} ` : ''}found`;
+        if (state.group && groupById.get(state.group).title === 'Other') title = `${countFound(list)} of ${list.length} others found`;
+    } else if (v.name === 'cat') { const l = locsByCat.get(v.cat); title = `${countFound(l)} of ${l.length} ${plural(catById.get(v.cat)).toLowerCase()} found`; }
+    if (!full) { const t = head.querySelector('h1, h2'); if (t && title) t.textContent = title; return; }
+
+    if (v.name === 'home') {
+        const clear = el('button', { type: 'button', 'aria-label': 'Clear search', hidden: !query, onclick: () => { input.value = ''; type(); input.focus(); } }, icon('x', 18));
+        const input = el('input', { type: 'search', placeholder: 'Search locations', 'aria-label': 'Search locations', autocomplete: 'off', enterkeyhint: 'search' });
+        input.value = query;
+        let timer;
+        const type = () => { query = input.value; clear.hidden = !query; clearTimeout(timer); timer = setTimeout(() => { renderBody(); refreshPins(); }, 90); };   // 90 ms pause before searching
+        input.addEventListener('input', type);
+        input.addEventListener('focus', () => { if (PHONE.matches) setSnap('full'); });
+        input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(timer); renderBody(); $('#body .loc__main')?.click(); } });
+        head.replaceChildren(handle(), el('div', { class: 'head__row' }, el('h1', { class: 'num' }, title), collapse()), el('div', { class: 'search' }, icon('search', 18), input, clear));
+    } else if (v.name === 'cat') {
+        head.replaceChildren(handle(), el('div', { class: 'head__row' }, roundBtn('back', 'Back', back), el('h2', { class: 'num' }, title), collapse()));
+    } else {
+        const cat = catById.get(locById.get(v.id).cat);
+        head.replaceChildren(handle(), el('div', { class: 'head__row' }, roundBtn('back', 'Back', back), el('div', { class: 'kind', style: 'flex:1' }, glyph(cat, 20), cat.title), collapse()));
     }
+}
 
-    function setPanel(collapsed) {
-        state.panelCollapsed = collapsed;
-        $('#progress-panel').classList.toggle('is-collapsed', collapsed);
-        $('#progress-toggle').setAttribute('aria-expanded', String(!collapsed));
-        saveState();
+function locRow(loc, { showCat = false } = {}) {
+    const on = isFound(loc.id), sub = showCat ? catById.get(loc.cat).title : hint(loc);
+    return el('div', { class: `loc${on ? ' is-found' : ''}`, 'data-loc': loc.id },
+        el('button', { type: 'button', class: 'loc__main', onclick: () => openDetail(loc.id) }, thumb(loc),
+            el('span', { class: 'loc__text' }, el('span', { class: 'loc__title' }, loc.title), sub ? el('span', { class: 'loc__sub' }, sub) : null)),
+        el('button', { type: 'button', class: 'tick', 'aria-pressed': String(on), 'aria-label': `Found: ${loc.title}`, onclick: () => setFound(loc.id, !isFound(loc.id)) }, el('span', {}, icon('check', 16))));
+}
+function nothing(msg, action, onclick) { return el('div', { class: 'empty' }, msg, action ? el('button', { type: 'button', onclick }, action) : null); }
+const showFound = () => { state.hideFound = false; changed(); renderBody(); };
+
+function renderBody({ keep = false } = {}) {
+    const v = view(), body = $('#body'), top = body.scrollTop, focusKey = document.activeElement?.dataset?.key;
+    let kids = [];
+    if (v.name === 'home' && query.trim()) {
+        const hits = searchHits();
+        kids = hits.length ? hits.slice(0, MAX_RESULTS).map((l) => locRow(l, { showCat: true })) : [nothing(`Nothing matches "${query.trim()}".`, state.hideFound ? 'Include found locations' : null, showFound)];
+    } else if (v.name === 'home') {
+        const bulk = el('div', { class: 'sec' }, el('h3', {}, 'Pins on the map'), el('span', {},
+            el('button', { type: 'button', 'data-key': 'all', onclick: () => { groupCats().forEach((c) => state.hidden.delete(c)); changed(); } }, 'Show all'),
+            el('button', { type: 'button', 'data-key': 'none', onclick: () => { groupCats().forEach((c) => state.hidden.add(c)); changed(); } }, 'Hide all')));
+        kids = [bulk, ...DATA.groups.filter((g) => !state.group || g.id === state.group).flatMap((g) => [
+            state.group ? null : el('div', { class: 'sec' }, el('h3', {}, g.title)),
+            ...g.categories.map(catRow)])].filter(Boolean);
+    } else if (v.name === 'cat') {
+        const all = locsByCat.get(v.cat), list = all.filter((l) => !(state.hideFound && isFound(l.id)));
+        if (!keep || !v.order) v.order = [...all].sort((a, b) => isFound(a.id) - isFound(b.id)).map((l) => l.id);   // unfound first; ticking doesn't move rows
+        const show = new Set(list.map((l) => l.id));
+        kids = list.length ? v.order.filter((id) => show.has(id)).map((id) => locRow(locById.get(id))) : [nothing('You found all of these.', 'Show found locations', showFound)];
+    } else kids = detail(locById.get(v.id));
+    body.replaceChildren(...kids);
+    body.classList.remove('is-entering');
+    if (keep) { body.scrollTop = top; if (focusKey) body.querySelector(`[data-key="${focusKey}"]`)?.focus(); return; }
+    body.scrollTop = 0;
+    [...body.children].slice(0, 9).forEach((n, i) => { n.style.animationDelay = `${i * 22}ms`; });   // 22 ms between rows
+    [...body.children].slice(9).forEach((n) => { n.style.animation = 'none'; });
+    void body.offsetWidth; body.classList.add('is-entering');
+}
+function catRow(cid) {
+    const cat = catById.get(cid), all = locsByCat.get(cid), f = countFound(all), off = state.hidden.has(cid);
+    return el('div', { class: `cat${off ? ' is-hidden' : ''}` },
+        el('button', { type: 'button', class: 'cat__main', 'data-key': `c${cid}`, onclick: () => { go({ name: 'cat', cat: cid }); fitWhole(); } },
+            el('span', { class: 'cat__ico' }, ring(44, f / all.length, colorOf(cat)), glyph(cat, 20)),
+            el('span', {}, el('span', { class: 'cat__name' }, plural(cat)), el('span', { class: 'cat__sub num' }, `${f} of ${all.length} found`))),
+        el('button', { type: 'button', class: 'icon-btn', 'data-key': `e${cid}`, 'aria-pressed': String(!off), 'aria-label': `${plural(cat)} on the map`, title: off ? 'Show on the map' : 'Hide from the map',
+            onclick: () => { off ? state.hidden.delete(cid) : state.hidden.add(cid); changed(); } }, icon(off ? 'eye-off' : 'eye')));
+}
+
+function pictures(loc) {
+    const p = PHOTOS[loc.id];
+    if (!p && !loc.media.length) return null;
+    const open = (e) => photo(e.currentTarget.querySelector('img').currentSrc);
+    const box = el('figure', { class: 'photos' });
+    if (p) {
+        const img = el('img', { src: `img/${loc.id}.webp`, width: p.w, height: p.h, alt: `${loc.title} in the game` });
+        const btn = el('button', { type: 'button', 'aria-label': 'Open photo', onclick: open }, img), credit = el('figcaption', {}, 'From the ', el('a', { href: p.page, target: '_blank', rel: 'noopener noreferrer' }, 'L.A. Noire Wiki'));
+        let tries = 0;
+        img.addEventListener('error', () => {               // local copy missing: use the wiki's, and if that fails too, show the bigger map instead
+            if (!tries++) { img.referrerPolicy = 'no-referrer'; img.src = p.src; return; }
+            btn.remove(); credit.remove();
+            if (!loc.media.length) { box.remove(); document.querySelector('.city')?.replaceWith(cityMap(loc, true)); }
+        });
+        box.append(btn, credit, ...loc.media.map(extra));      // the extra ones come from MapGenie, so the credit stays with the first
+    } else box.append(...loc.media.map(extra));
+    function extra(src) { return el('button', { type: 'button', 'aria-label': 'Open photo', onclick: open }, el('img', { src, alt: loc.title })); }
+    return box;
+}
+function detail(loc) {
+    const q = (s) => (s.wiki ? loc.title : `L.A. Noire ${loc.title} ${GUIDE_SUFFIX[catById.get(loc.cat).title] || catById.get(loc.cat).title}`);
+    let desc = null;
+    if (loc.desc) {
+        desc = el('div', { class: 'desc' }); desc.innerHTML = md.render(loc.desc);      // html is off in markdown-it, so notes can't inject markup
+        desc.querySelectorAll('a').forEach((a) => {
+            const m = /[?&]locationIds=(\d+)/.exec(a.getAttribute('href') || '');
+            if (m && locById.has(+m[1])) { a.href = `?locationIds=${m[1]}`; a.addEventListener('click', (e) => { e.preventDefault(); openDetail(+m[1]); }); }
+            else { a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+        });
     }
+    return [
+        el('h2', { class: 'detail__title', tabindex: '-1' }, loc.title),
+        pictures(loc),
+        desc,
+        cityMap(loc, !PHOTOS[loc.id] && !loc.media.length),
+        el('div', { class: 'guides' }, el('span', {}, 'Look it up'), GUIDE_SITES.map((s) => el('a', { class: 'pill', href: s.url.replace('{q}', encodeURIComponent(q(s))), target: '_blank', rel: 'noopener noreferrer' }, s.label))),
+    ].filter(Boolean);
+}
+function renderFoot() {
+    const v = view(), foot = $('#foot');
+    foot.hidden = v.name !== 'detail';
+    if (foot.hidden) return;
+    const on = isFound(v.id), had = foot.contains(document.activeElement) && document.activeElement.classList.contains('btn');
+    foot.replaceChildren(
+        el('button', { type: 'button', class: 'btn', 'aria-pressed': String(on), onclick: () => setFound(v.id, !on) }, on ? icon('check') : null, on ? 'Found' : 'Mark as found'),
+        roundBtn('link', 'Copy link', () => copyLink(v.id)));
+    if (had) foot.querySelector('.btn').focus();
+}
+function copyLink(id) {
+    const url = `${LIVE_URL}?locationIds=${id}`;
+    (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => toast('Link copied')).catch(() => prompt('Copy this link:', url));
+}
+function photo(src) {
+    const from = document.activeElement;
+    const box = el('button', { type: 'button', class: 'viewer', 'aria-label': 'Close photo', onclick: () => { box.remove(); from?.focus(); } }, el('img', { src, alt: '' }));
+    document.body.append(box); box.focus();
+}
 
-    $('#progress-toggle').addEventListener('click', () => setPanel(!state.panelCollapsed));
-    $('#hide-found').addEventListener('change', (e) => {
-        state.hideFound = e.target.checked;
-        afterChange();
-        if (state.hideFound && popupId && isFound(popupId)) popup.remove();
-    });
+function setClosed(on) {
+    state.closed = on; save();
+    document.body.classList.toggle('is-panel-closed', on);
+    map.easeTo({ padding: pad(), duration: CALM.matches ? 0 : 280 });
+    (on ? $('#reopen') : $('.collapse'))?.focus({ preventScroll: true });
+}
+$('#reopen').onclick = () => setClosed(false);
 
-    // Export uses MapGenie's own shape ({ locations: { id: true } }) so files are interchangeable.
-    $('#export-btn').addEventListener('click', () => {
-        const blob = new Blob([JSON.stringify({ locations: state.found }, null, 1)], { type: 'application/json' });
-        const a = el('a', { href: URL.createObjectURL(blob), download: `lanoire-progress-${new Date().toISOString().slice(0, 10)}.json` });
-        a.click();
-        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+// ---------- Phone sheet: drag the top of the panel, or tap the handle ----------
+let snap = 'half';
+const sheetPx = (s) => Math.round(s === 'peek' ? SHEET.peek : s === 'full' ? innerHeight - SHEET.top : innerHeight * SHEET.half);
+function setSnap(s) {
+    snap = s;
+    document.documentElement.style.setProperty('--sheet', `${sheetPx(s)}px`);
+    document.body.classList.toggle('is-full', s === 'full');
+}
+{
+    const head = $('#head'), panel = $('#panel');
+    let d = null, dragged = false;
+    head.addEventListener('pointerdown', (e) => { dragged = false; if (PHONE.matches && e.isPrimary) d = { y: e.clientY, h: sheetPx(snap), t: performance.now(), on: false }; });
+    window.addEventListener('pointermove', (e) => {
+        if (!d) return;
+        const dy = d.y - e.clientY;
+        if (!d.on && Math.abs(dy) < 8) return;                    // 8 px before a touch counts as a drag
+        d.on = dragged = true; panel.classList.add('is-dragging');
+        d.now = Math.max(SHEET.peek - 20, Math.min(sheetPx('full'), d.h + dy));
+        document.documentElement.style.setProperty('--sheet', `${d.now}px`);
     });
+    const end = (e) => {
+        if (!d) return;
+        const g = d; d = null; panel.classList.remove('is-dragging');
+        if (!g.on) return;
+        const order = ['peek', 'half', 'full'], speed = (g.y - e.clientY) / (performance.now() - g.t);   // px per ms
+        let to = order.reduce((a, b) => (Math.abs(sheetPx(b) - g.now) < Math.abs(sheetPx(a) - g.now) ? b : a));
+        if (Math.abs(speed) > 0.5 && to === snap) to = order[Math.max(0, Math.min(2, order.indexOf(snap) + Math.sign(speed)))];   // quick flick = next stop
+        setSnap(to);
+    };
+    window.addEventListener('pointerup', end);
+    window.addEventListener('pointercancel', end);
+    head.addEventListener('click', (e) => { if (dragged) { e.preventDefault(); e.stopPropagation(); dragged = false; } }, true);   // a drag is not a tap
+}
+addEventListener('resize', () => setSnap(snap));
 
-    $('#import-input').addEventListener('change', async (e) => {
-        const file = e.target.files[0];
-        e.target.value = '';
-        if (!file) return;
-        try {
-            const json = JSON.parse(await file.text());
-            const src = json.locations || json.found || json;
-            const next = Object.fromEntries(Object.keys(src).filter((k) => src[k] && locById.has(+k)).map((k) => [k, true]));
-            if (!confirm(`Replace current progress with ${Object.keys(next).length} found locations from "${file.name}"?`)) return;
-            state.found = next;
-            afterChange();
-            if (popupId) openPopup(popupId);
-            toast('Progress imported');
-        } catch (err) {
-            alert(`Couldn't read that file: ${err.message}`);
-        }
-    });
+// ---------- Menu ----------
+function setMenu(open) { $('#menu').hidden = !open; $('#menu-btn').setAttribute('aria-expanded', String(open)); disarm(); renderSaves(false); renderSaved(); if (open) $('#menu button:not([hidden])').focus({ preventScroll: true }); }
+const disarm = () => { $('#clear').classList.remove('is-armed'); $('#clear span').textContent = 'Clear progress'; };
+$('#menu-btn').onclick = () => setMenu($('#menu').hidden);
+document.addEventListener('pointerdown', (e) => { if (!$('#menu').hidden && !e.target.closest('#menu, #menu-btn')) setMenu(false); });
+$('#tint').onclick = () => { state.tint = !state.tint; save(); paintGlass(); };      // the menu stays open, so you can compare
+$('#autosave').onclick = () => (saveFile.mode === 'on' ? stopFile() : saveFile.mode === 'ask' ? reconnectFile() : startFile());
+$('#save-link').onclick = () => { const url = packLink(); (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { setMenu(false); toast('Save link copied. Open it on another device to load this progress'); }).catch(() => prompt('Copy this link:', url)); };
+$('#earlier').onclick = () => renderSaves($('#saves').hidden);
+$('#export').onclick = () => {
+    const url = URL.createObjectURL(new Blob([packFile()], { type: 'application/json' }));
+    el('a', { href: url, download: `lockhart-progress-${new Date().toISOString().slice(0, 10)}.json` }).click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000); setMenu(false); toast('Progress exported');
+};
+$('#import').addEventListener('change', async (e) => {
+    const file = e.target.files[0]; e.target.value = '';
+    if (file) importText(await file.text());
+});
+function importText(text) {
+    setMenu(false);
+    let got = null; try { got = readFile(text); } catch { /* not one of ours */ }
+    const n = got ? Object.keys(got.found).length : 0;
+    if (!n) return void toast('That file has no Lockhart progress in it');
+    replaceProgress(got.found, `Imported ${n} found locations`, 'Before an import');
+    return got;
+}
+// Where the browser allows it, importing a save file also goes back to saving into it
+if (saveFile.can) $('#import').addEventListener('click', async (e) => {
+    e.preventDefault();
+    try {
+        const [handle] = await showOpenFilePicker({ types: FILE_TYPES }), got = importText(await (await handle.getFile()).text());
+        if (!got?.autosave || (saveFile.handle && await saveFile.handle.isSameEntry(handle) && saveFile.mode === 'on')) return;
+        if (await handle.requestPermission({ mode: 'readwrite' }) === 'granted') { await linkFile(handle, got.savedAt); if (saveFile.mode === 'on') toast(`Loaded, and saving to ${handle.name} again`); }
+    } catch (err) { if (err.name !== 'AbortError') toast("Couldn't open that file"); }
+});
+$('#clear').onclick = () => {
+    if (!$('#clear').classList.contains('is-armed')) { $('#clear').classList.add('is-armed'); $('#clear span').textContent = 'Tap again to clear'; return; }
+    setMenu(false); replaceProgress({}, 'Progress cleared', 'Before clearing');
+};
 
-    $('#reset-btn').addEventListener('click', () => {
-        if (!confirm('Clear all found markers? Export first if you want a backup.')) return;
-        state.found = {};
-        afterChange();
-        if (popupId) openPopup(popupId);
-        toast('Progress cleared');
-    });
+document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if ($('.viewer')) $('.viewer').click();
+    else if (!$('#menu').hidden) { setMenu(false); $('#menu-btn').focus(); }
+    else if (query && view().name === 'home') { query = ''; render(); $('.search input').focus(); }
+    else back();
+});
 
-    // ---------- Init ----------
-    document.body.classList.toggle('sidebar-closed', state.sidebarClosed);
-    $('#sidebar-toggle').setAttribute('aria-expanded', String(!state.sidebarClosed));
-    setPanel(state.panelCollapsed);
-    renderCategories();
-    renderTracker();
-    saveState();
-    document.addEventListener('keydown', (e) => {
-        if (e.key === 'Escape') { document.querySelector('.lightbox')?.remove(); }
-    });
+// ---------- Start ----------
+document.body.classList.toggle('is-panel-closed', state.closed);
+setSnap('half');
+render();
+map.setPadding(pad());
+renderSaved(); openLink(); findFile();
 })();
