@@ -1,134 +1,989 @@
+/* ==========================================================================
+   Motion system modelled on honest.fi (timings/easings measured with REA).
+   Body state classes driven by script/main.js:
+     .is-loaded     boot finished (fonts ready + 2 rAF)
+     .is-detail     a section's caption is open
+     .is-about      about overlay is open
+     .is-closing    detail caption is blurring out
+     .is-returning  2.6s window after leaving detail (staggers list chrome back)
+     .is-pull-reset kills pull transitions for one frame
+   Custom property --pull (0–28) is set while wheel/swipe-to-close is in progress.
+
+   HOW TO TWEAK
+   - Durations: the "1.2s" / "0.55s" values in each `transition:` / `animation:`.
+     Bigger = slower. Keep in/out pairs roughly balanced or states feel laggy.
+   - Delays: the trailing time in a transition (e.g. `... var(--ease-fade) 0.3s`)
+     or `animation-delay`. These create the staggered "one after another" feel.
+   - Easing: swap any var(--ease-*) for another from :root below.
+   - Brightness: .media-layer__frame opacity values (list / detail / about).
+   - JS-side timings (stagger, pull distance, slideshow speed) live at the top
+     of script/main.js under "Motion constants".
+   ========================================================================== */
+:root {
+    --bg: #040911;
+    --text: #f5f7fa;                       /* main text colour */
+    --text-muted: rgba(245, 247, 250, 0.72);
+    --accent-ice: #a5d7e8;                 /* focus outlines + link hover */
+
+    /* Glow: tinted halo behind text. Colour is derived from the text's own
+       currentColor via color-mix, so it always matches whatever colour the text
+       is set to. Raise the % = stronger tint, raise the blur radius = wider halo.
+       Set --text-glow to `none` here to switch all glow off at once. */
+    --text-glow: 0 0 18px color-mix(in srgb, currentColor 34%, transparent);
+    --text-glow-soft: 0 0 8px color-mix(in srgb, currentColor 22%, transparent);
+
+    --font-sans:  'Montserrat', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    --font-serif: 'Newsreader', Georgia, 'Times New Roman', serif;
+
+    /* Easing curves. Preview/edit any of these at https://cubic-bezier.com */
+    --ease-out:      cubic-bezier(0.22, 1, 0.36, 1);   /* quick start, soft landing — general UI */
+    --ease-in-out:   cubic-bezier(0.45, 0, 0.55, 1);   /* symmetric — dimming / fading out */
+    --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);    /* very fast start, long glide — rise-ins, push-in */
+    --ease-fade:     cubic-bezier(0.35, 0, 0.15, 1);   /* slow start, smooth finish — opacity fades */
+    --ease-reveal:   cubic-bezier(0.2, 0.8, 0.2, 1);   /* caption / about text reveal */
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+html, body {
+    margin: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    overscroll-behavior: none;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    -webkit-text-size-adjust: 100%;
+    text-size-adjust: 100%;
+}
+
 body {
-	margin: 0;
-	padding: 0;
-	background: linear-gradient(to right, #000B18, #00172D, #00264D, #02386E);
-	background-size: 800% 800%;
-	animation: gradient 18s ease-in-out infinite;
-	/* border: red 1px solid; */
+    overflow: hidden;
+    font-family: var(--font-sans);
+}
+
+/* ==========================================================================
+   Media stack — slow push-in on boot
+   ========================================================================== */
+.media-stack {
+    position: fixed;
+    inset: 0;
+    z-index: 0;
+    opacity: 0;
+    scale: 1.08;   /* starting zoom of the push-in; 1 = no push-in, 1.15 = more dramatic */
+    /* Base colour behind every layer (visible where a layer is transparent) */
+    background: radial-gradient(circle at 50% 42%, #0a1f38 0%, #040b15 58%, #02050a 100%);
+    /* fade-in length | zoom-settle length (longer = slower, more cinematic) */
+    transition: opacity 2.2s var(--ease-fade), scale 3.6s var(--ease-out-expo);
+}
+
+.is-loaded .media-stack { opacity: 1; scale: 1; }
+
+/* Each section = one layer; only .is-active is visible. Crossfade in 1.2s, out 1.1s. */
+.media-layer {
+    position: absolute;
+    inset: 0;
+    opacity: 0;
+    transition: opacity 1.1s var(--ease-out);   /* outgoing background fade-out */
+}
+
+.media-layer.is-active {
+    opacity: 1;
+    z-index: 1;
+    transition-duration: 1.2s;                  /* incoming background fade-in */
+}
+
+/* Frame brightness: dim in list, bright in detail, dimmer in about */
+.media-layer__frame {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    opacity: 0.4;   /* background brightness in LIST view (0 = black, 1 = full) */
+    transition: opacity 1.4s var(--ease-in-out);
+}
+
+.is-detail .media-layer__frame {
+    opacity: var(--detail-brightness, 0.72);   /* brightness in DETAIL view (lower = calmer glow behind text) */
+    transition: opacity 2s var(--ease-out);
+}
+
+.is-about .media-layer__frame {
+    opacity: 0.35;   /* brightness behind the ABOUT overlay */
+    transition: opacity 1.4s var(--ease-in-out);
+}
+
+/* Sections with `bright: true` in main.js use this lower detail brightness */
+.media-layer--bright { --detail-brightness: 0.45; }
+
+/* ==========================================================================
+   VIDEO BACKGROUND (used when a section sets `video:` in main.js)
+   object-fit: cover keeps 16:9 footage full-bleed at any window shape, so no
+   letterboxing and no JS sizing. The clip is muted + looping and never takes
+   clicks, so the list, close button and links stay usable above it.
+   ========================================================================== */
+.media-layer__video {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    pointer-events: none;
+    /* Blend the footage into the site palette; raise brightness for more punch */
+    filter: saturate(0.95) contrast(1.04) brightness(0.95);
+}
+
+/* Poster hides the black first frame until the clip is actually painting */
+.media-layer__poster-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    opacity: 1;
+    transition: opacity 0.8s var(--ease-out);
+    pointer-events: none;
+}
+
+.media-layer__frame--playing .media-layer__poster-img { opacity: 0; }
+
+/* Footage needs more light than a flat glow, plus a soft scrim so the big list
+   type stays readable over busy frames. */
+.media-layer__frame--video { opacity: 0.62; }
+.is-detail .media-layer__frame--video { opacity: 0.85; }
+.is-about  .media-layer__frame--video { opacity: 0.3;  }
+/* Sections marked bright (light footage) dim further when the caption is open */
+.is-detail .media-layer--bright .media-layer__frame--video { opacity: 0.3; }       /* Helios One. Higher = brighter video, harder to read */
+.is-detail .media-layer[data-work="la-noire"] .media-layer__frame--video { opacity: 0.6; }
+/* Phones: the footage's own text sits right behind the caption, so both go darker */
+@media (max-width: 820px) and (orientation: portrait) {
+    .is-detail .media-layer--bright .media-layer__frame--video { opacity: 0.2; }
+    .is-detail .media-layer[data-work="la-noire"] .media-layer__frame--video { opacity: 0.35; }
+}
+
+.media-layer__frame--video::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background:
+        radial-gradient(ellipse 62% 58% at 50% 50%, rgba(4, 9, 17, 0.5) 0%, rgba(4, 9, 17, 0.26) 55%, rgba(4, 9, 17, 0.04) 100%),
+        linear-gradient(to bottom, rgba(4, 9, 17, 0.35) 0%, rgba(4, 9, 17, 0) 28%, rgba(4, 9, 17, 0) 72%, rgba(4, 9, 17, 0.45) 100%);
+}
+
+/* ==========================================================================
+   BACKGROUND GLOW — default backdrop for sections without a `video:`.
+   Each section renders three blurred blobs tinted from `glow: [...]` in
+   main.js. Switching sections crossfades the whole glow (the layer fade above
+   handles the switch); the drifting lives on .is-glowing.
+   Tweak: --glow-blur (softness), blob sizes/positions below, and the drift
+   duration (22s) for speed.
+   ========================================================================== */
+.media-layer__glow {
+    position: absolute;
+    inset: 0;
+    overflow: hidden;
+    --glow-blur: 70px;
+    --c: #a5d7e8;   /* fallback colour if a section defines none */
+}
+
+.glow-blob {
+    position: absolute;
+    border-radius: 50%;
+    background: radial-gradient(circle at 50% 50%,
+        var(--c) 0%,
+        color-mix(in srgb, var(--c) 55%, transparent) 42%,
+        transparent 72%);
+    filter: blur(var(--glow-blur));
+    opacity: 0.9;
+    will-change: transform;
+}
+
+/* Three overlapping lights: top-centre, lower-left, lower-right */
+.glow-blob--a {
+    width: 78vmax; height: 78vmax;
+    left: 50%; top: 46%;
+    translate: -50% -50%;
+    opacity: 1;
+}
+.glow-blob--b {
+    width: 62vmax; height: 62vmax;
+    left: 18%; top: 82%;
+    translate: -50% -50%;
+    opacity: 0.85;
+}
+.glow-blob--c {
+    width: 58vmax; height: 58vmax;
+    left: 82%; top: 78%;
+    translate: -50% -50%;
+    opacity: 0.7;
+}
+
+/* Drift only while the layer is active, so hidden layers cost nothing */
+.is-glowing .glow-blob--a { animation: glow-drift-a 22s var(--ease-in-out) infinite alternate; }
+.is-glowing .glow-blob--b { animation: glow-drift-b 26s var(--ease-in-out) infinite alternate; }
+.is-glowing .glow-blob--c { animation: glow-drift-c 30s var(--ease-in-out) infinite alternate; }
+
+@keyframes glow-drift-a {
+    0%   { transform: translate3d(-3%, -2%, 0) scale(1); }
+    100% { transform: translate3d(3%, 3%, 0)   scale(1.12); }
+}
+@keyframes glow-drift-b {
+    0%   { transform: translate3d(2%, 3%, 0)   scale(1.08); }
+    100% { transform: translate3d(-4%, -2%, 0) scale(1); }
+}
+@keyframes glow-drift-c {
+    0%   { transform: translate3d(-2%, 3%, 0)  scale(1.05); }
+    100% { transform: translate3d(3%, -3%, 0)  scale(1.15); }
+}
+
+.media-layer__media {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    -webkit-user-drag: none;
+}
+
+/* Image slideshows: hard cut every 400ms */
+.media-layer__frame.has-slideshow .media-layer__media { opacity: 0; }
+.media-layer__frame.has-slideshow .media-layer__media.is-shown { opacity: 1; }
+
+
+/* ==========================================================================
+   Detail caption (lives inside each media layer)
+   ========================================================================== */
+.media-layer__caption {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    align-items: center;
+    padding: 32px;              /* honest.fi uses a flat 32px safe area; the flex
+                                   centring keeps copy clear of the name and close button */
+    text-align: center;
+    font-family: var(--font-serif);
+    /* honest.fi reference (measured on the live page): 15px / 135% / -0.15px */
+    font-size: 15px;
+    line-height: 135%;
+    letter-spacing: -0.01em;
+    /* dark shadow keeps text readable on bright footage; glow sits in front of the background */
+    text-shadow:
+        var(--text-glow),
+        0 2px 16px rgba(0, 0, 0, 0.45);
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.9s var(--ease-in-out);
+}
+
+.media-layer--bright .media-layer__caption {
+    text-shadow:
+        var(--text-glow-soft),
+        0 0 1px rgba(0, 0, 0, 0.3),
+        0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+.is-detail .media-layer.is-active .media-layer__caption {
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity 1.1s var(--ease-fade) 0.15s;   /* caption container fade-in + delay */
+}
+
+/* Pull-to-close lifts the copy a quarter of the pull distance */
+.media-layer__caption p,
+.media-layer__entries {
+    width: min(450px, 100%);   /* honest.fi line measure */
+    margin: 0 0 1em;           /* one line of space between blocks */
+    /* -0.25px per pull unit = text lifts up to ~7px while pulling; raise for more lift */
+    translate: 0 calc(var(--pull, 0) * -0.25px);
+    transition: translate 0.7s var(--ease-out);
+}
+
+.media-layer__caption p:last-of-type { margin-bottom: 0; }
+
+.media-layer__title {
+    font-family: var(--font-sans);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+}
+
+.media-layer__entries {
+    margin: 1.5em 0 0;
+    padding: 0;
+    list-style: none;
+}
+
+.media-layer__entry {
+    padding: 11px 16px;
+    border-top: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.media-layer__entry:last-child { border-bottom: 1px solid rgba(255, 255, 255, 0.1); }
+
+.media-layer__entry-title {
+    display: block;
+    font-weight: 600;
+    font-size: 15px;
+    line-height: 1.35;
+    margin-bottom: 2px;
+}
+
+.media-layer__entry-desc {
+    display: block;
+    font-family: var(--font-sans);
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: var(--text-muted);
+}
+
+.media-layer__meta {
+    position: absolute;
+    left: 32px;
+    right: 32px;
+    bottom: 80px;   /* distance of the "SECTION: …" label above the screen bottom */
+    text-align: center;
+    font-family: var(--font-sans);
+    font-weight: 500;
+    font-size: 10px;
+    letter-spacing: -0.01em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+}
+
+/* Close: caption fades, copy drifts up + blurs, meta winks out */
+.is-closing .media-layer.is-active .media-layer__caption {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 1.4s var(--ease-in-out);   /* caption fade-out when closing */
+}
+
+/* Swap to a keyframe without blur so the JS-frozen inline filter can transition */
+.is-closing .media-layer.is-active .media-layer__caption .reveal { animation-name: reveal-scale; }
+
+.is-closing .media-layer.is-active .media-layer__caption p,
+.is-closing .media-layer.is-active .media-layer__entries {
+    translate: 0 calc(var(--pull, 0) * -0.25px - 6px);   /* -6px = extra upward drift on close */
+    filter: blur(12px);                                  /* how blurry text gets as it leaves */
+    transition:
+        translate 1.2s var(--ease-out-expo),
+        filter 1s var(--ease-out);
+}
+
+.is-closing .media-layer.is-active .media-layer__meta {
+    filter: opacity(0);
+    transition: filter 0.55s var(--ease-fade) 0.2s;
+}
+
+/* ==========================================================================
+   Vignette
+   ========================================================================== */
+.vignette {
+    position: fixed;
+    inset: 0;
+    z-index: 2;
+    pointer-events: none;
+    background: radial-gradient(ellipse at center,
+        rgba(4, 9, 17, 0)    50%,
+        rgba(4, 9, 17, 0.2)  70%,
+        rgba(4, 9, 17, 0.45) 85%,
+        rgba(4, 9, 17, 0.75) 100%);   /* last alpha = corner darkness; first % = clear centre size */
+    opacity: 0;
+    transition: opacity 2.2s var(--ease-fade) 0.3s;   /* vignette fade-in on load */
+}
+
+.is-loaded .vignette { opacity: 1; }
+.is-about .vignette  { opacity: 0; }
+
+/* ==========================================================================
+   Filmic grain
+   A tiled noise tile drawn as an inline SVG (no image file needed), blended
+   over everything. Tweak: --grain-opacity (strength), background-size (grain
+   scale — bigger = coarser), and mix-blend-mode (overlay = contrasty,
+   soft-light = gentler, normal = flat grey speckle).
+   ========================================================================== */
+.grain {
+    position: fixed;
+    inset: 0;
+    z-index: 60;                 /* above content, below nothing interactive (clicks pass through) */
+    pointer-events: none;
+    opacity: var(--grain-opacity, 0.025);
+    mix-blend-mode: overlay;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='200' height='200'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='200' height='200' filter='url(%23n)'/%3E%3C/svg%3E");
+    background-size: 200px 200px;
+    background-repeat: repeat;
+}
+
+/* Animate the tile so the grain "boils" like film. Remove this block for a
+   static grain, or slow the duration down for calmer movement. */
+.grain::before {
+    content: "";
+    position: absolute;
+    inset: -10%;                 /* only needs to cover the ±3% shift below; keeps the layer small */
+    background-image: inherit;
+    background-size: inherit;
+    animation: grain-shift 1.2s steps(6) infinite;
+    will-change: transform;
+}
+
+@keyframes grain-shift {
+    0%   { transform: translate3d(0, 0, 0); }
+    20%  { transform: translate3d(-3%, 2%, 0); }
+    40%  { transform: translate3d(2%, -3%, 0); }
+    60%  { transform: translate3d(-2%, -2%, 0); }
+    80%  { transform: translate3d(3%, 3%, 0); }
+    100% { transform: translate3d(0, 0, 0); }
+}
+
+/* Phones: honest.fi shrinks caption copy to 13px and about copy to 14px,
+   and the vignette is lighter so small screens don't feel boxed in. */
+@media (max-width: 640px) {
+    .media-layer__caption { font-size: 13px; }
+    .about__lede,
+    .about__meta { font-size: 14px; }
+
+    .vignette {
+        background: radial-gradient(ellipse at center,
+            rgba(4, 9, 17, 0)    55%,
+            rgba(4, 9, 17, 0.15) 75%,
+            rgba(4, 9, 17, 0.45) 100%);
+    }
+}
+
+/* ==========================================================================
+   Fixed labels (top identity + bottom "About")
+   ========================================================================== */
+.fixed-label {
+    position: fixed;
+    left: 50%;
+    top: 30px;   /* name label distance from top */
+    transform: translateX(-50%);
+    z-index: 10;
+    margin: 0;
+    text-align: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 1.4s var(--ease-fade) 0.3s;   /* label fade-in length + delay */
+    -webkit-tap-highlight-color: transparent;
+}
+
+.is-loaded .fixed-label { opacity: 1; }
+
+.fixed-label:focus-visible {
+    outline: 1px solid var(--accent-ice);
+    outline-offset: 6px;
+    border-radius: 4px;
+}
+
+/* Labels are real <button>s: strip native button chrome */
+.fixed-label__btn,
+.fixed-label--bottom {
+    appearance: none;
+    background: none;
+    border: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.fixed-label--top {
+    font-size: inherit;
+    font-weight: inherit;
+    transition: none;
+}
+
+.fixed-label__btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 0;
+    color: var(--text);
+}
+
+.fixed-label__btn:focus-visible {
+    outline: 1px solid var(--accent-ice);
+    outline-offset: 6px;
+    border-radius: 4px;
+}
+
+/* Name then title rise in, 150ms apart */
+.fixed-label__btn > span { opacity: 0; }
+
+.is-loaded .fixed-label__btn > span {
+    animation:
+        rise-in     1.6s var(--ease-out-expo) forwards,
+        reveal-blur 1.6s var(--ease-out-expo) backwards;
+    animation-delay: 0.25s;   /* when the name starts rising */
+}
+
+/* Title rises slightly after the name — the gap (0.15s) is the stagger */
+.is-loaded .fixed-label__btn > .fixed-label__title { animation-delay: 0.4s; }
+
+.fixed-label__name,
+.fixed-label__title {
+    display: block;
+    line-height: 1.25;
+}
+
+.fixed-label__name {
+    text-shadow: var(--text-glow-soft);
+    font-family: var(--font-sans);
+    font-weight: 600;
+    font-size: clamp(13px, calc(1.5vw - 1px), 16px);   /* name size: min, fluid, max */
+    letter-spacing: -0.005em;
+}
+
+.fixed-label__title {
+    text-shadow: var(--text-glow-soft);
+    font-family: var(--font-serif);
+    font-size: clamp(13px, calc(1.6vw - 1px), 15px);
+    letter-spacing: -0.01em;
+}
+
+.fixed-label--bottom {
+    top: auto;
+    bottom: 25px;   /* "About" distance from bottom */
+    padding: 5px;
+    color: var(--text);
+    font-family: var(--font-sans);
+    font-weight: 600;
+    font-size: 14px;
+    letter-spacing: -0.005em;
+    transition: opacity 1.2s var(--ease-fade) 0.6s;   /* "About" fade-in + delay on load/return */
+}
+
+@media (max-width: 640px) {
+    .fixed-label--bottom {
+        bottom: 18px;
+        padding: 16px 28px 12px;
+    }
+}
+
+.is-detail .fixed-label--bottom,
+.is-about  .fixed-label--bottom {
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 0.55s var(--ease-fade);
+}
+
+/* ==========================================================================
+   Close button — ring + CSS "X"; both react to --pull
+   ========================================================================== */
+.close-btn {
+    position: fixed;
+    left: 50%;
+    bottom: 18px;
+    transform: translateX(-50%);
+    z-index: 10;
+    display: grid;
+    place-items: center;
+    width: 44px;    /* tap target size (keep ≥ 44px for touch) */
+    height: 44px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background: none;
+    color: var(--text);
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    -webkit-tap-highlight-color: transparent;
+    transition: opacity 0.55s var(--ease-fade);
+}
+
+.close-btn::before {
+    content: "";
+    position: absolute;
+    inset: 7px;   /* ring size: bigger value = smaller ring */
+    border-radius: 50%;
+    /* ring brightens while pulling: 0.35 at rest → ~0.9 at full pull */
+    border: 1.5px solid rgba(255, 255, 255, calc(0.35 + var(--pull, 0) * 0.02));
+    /* ring grows while pulling: up to ~8% bigger */
+    scale: calc(1 + var(--pull, 0) * 0.003);
+    transition:
+        border-color 0.5s var(--ease-fade),
+        scale 0.6s var(--ease-out);
+}
+
+.close-btn__icon {
+    position: relative;
+    width: 11px;    /* X icon size */
+    height: 11px;
+    /* X spins while pulling: 3.2deg × 28 ≈ 90° at full pull */
+    rotate: calc(var(--pull, 0) * 3.2deg);
+    transition: rotate 0.7s var(--ease-out);
+}
+
+.close-btn__icon::before,
+.close-btn__icon::after {
+    content: "";
+    position: absolute;
+    left: 50%;
+    top: 50%;
+    width: 100%;
+    height: 1.5px;
+    background: currentColor;
+    translate: -50% -50%;
+    rotate: 45deg;
+}
+
+.close-btn__icon::after { rotate: -45deg; }
+
+.is-detail .close-btn,
+.is-about  .close-btn {
+    opacity: 1;
+    pointer-events: auto;
+    transition: opacity 1.2s var(--ease-fade) 0.6s;
+}
+
+.close-btn:focus-visible {
+    outline: 2px solid var(--accent-ice);   /* keyboard focus ring */
+    outline-offset: 2px;
+}
+.close-btn:focus-visible::before { border-color: rgba(255, 255, 255, 0.9); }
+
+@media (hover: hover) {
+    .close-btn:hover::before {
+        border-color: rgba(255, 255, 255, 0.9);
+        scale: 1.08;
+    }
+    .close-btn:hover .close-btn__icon { rotate: 90deg; }   /* hover spin amount */
+}
+
+.close-btn:active::before { scale: 0.94; }
+
+/* ==========================================================================
+   List — scroll-centred, snapping, edge-masked
+   ========================================================================== */
+.list-mask {
+    position: fixed;
+    inset: 0;
+    z-index: 3;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 1.3s var(--ease-fade);   /* list fade in/out when switching views */
+    /* Edge fade: 14% / 86% = how far from top/bottom the list fades out */
+    -webkit-mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%);
+            mask-image: linear-gradient(to bottom, transparent 0%, black 14%, black 86%, transparent 100%);
+}
+
+.is-loaded .list-mask { opacity: 1; }
+/* After closing a detail: wait this long before the list / "About" fade back */
+.is-returning .list-mask { transition-delay: 1.15s; }
+.is-returning .fixed-label--bottom { transition-delay: 1.25s; }
+
+.is-detail .list-mask,
+.is-about  .list-mask { opacity: 0; }
+
+.list {
+    position: absolute;
+    inset: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding-block: 50vh;
+    padding-block: 50svh;
+    scroll-snap-type: y proximity;   /* use `y mandatory` for a hard snap to each row */
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    overflow-anchor: none;
+    user-select: none;
+    -webkit-user-select: none;
+    pointer-events: auto;
+}
+
+.list::-webkit-scrollbar { display: none; }
+
+.is-detail .list,
+.is-about  .list { pointer-events: none; }
+
+.list__item {
+    flex: none;
+    padding: 1px 20px;
+    font-family: var(--font-serif);
+    font-optical-sizing: auto;
+    font-size: clamp(2rem, 5.2vw, 3.85rem);   /* list row size: min, fluid, max */
+    font-weight: 400;
+    letter-spacing: -0.015em;
+    line-height: 1.16;                          /* row spacing */
+    white-space: nowrap;
+    color: var(--text);
+    opacity: 0.3;   /* brightness of non-active rows */
+    /* Glow is part of text-shadow, so it inherits the row's opacity automatically:
+       dim rows faintly glow, the active row glows strongly. */
+    text-shadow: var(--text-glow);
+    scroll-snap-align: center;
+    cursor: pointer;
+    transition: opacity 0.6s var(--ease-fade);   /* row dimming speed */
+    /* Own compositor layer so opacity changes mid-scroll don't wait for a repaint
+       (iOS). Not a transform — that would shift the snap position. */
+    will-change: opacity;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.list__item.is-active {
+    opacity: 1;
+    transition-duration: 0.25s;   /* row lighting-up speed (faster than dimming on purpose) */
+}
+
+.list__item:focus-visible {
+    opacity: 1;   /* a focused row must be readable even if it isn't the centred one */
+    outline: 1px solid var(--accent-ice);
+    outline-offset: 6px;
+    border-radius: 6px;
+}
+
+/* Inner span carries the staggered rise + unblur (delay per row via --item-delay) */
+.list__item-inner {
+    display: block;
+    opacity: 0;
+    transform: translateY(0.5em);
+}
+
+.is-loaded .list__item-inner {
+    animation:
+        rise-in     1.8s var(--ease-out-expo) forwards,    /* rise length */
+        reveal-blur 1.8s var(--ease-out-expo) backwards;   /* unblur length */
+    /* 0.55s = wait before first row; --item-delay = per-row stagger (ITEM_STAGGER_MS in main.js) */
+    animation-delay: calc(0.55s + var(--item-delay, 0ms));
+}
+
+@media (max-width: 640px) {
+    .list__item {
+        white-space: normal;
+        text-align: center;
+        max-width: 90vw;
+        line-height: 1.2;
+    }
+}
+
+/* ==========================================================================
+   About overlay
+   ========================================================================== */
+.about-glass {
+    position: fixed;
+    inset: 0;
+    z-index: 4;
+    pointer-events: none;
+    background: rgba(4, 9, 17, 0.38);   /* glass tint darkness */
+    /* glass blur strength + colour boost */
+    -webkit-backdrop-filter: blur(48px) saturate(1.5);
+            backdrop-filter: blur(48px) saturate(1.5);
+    opacity: 0;
+    visibility: hidden;
+    transition:
+        opacity 0.9s var(--ease-in-out),
+        visibility 0s linear 0.9s;
+}
+
+.is-about .about-glass {
+    opacity: 1;
+    visibility: visible;
+    transition: opacity 1.1s var(--ease-fade), visibility 0s;
+}
+
+.about {
+    position: fixed;
+    inset: 0;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 32px;
+    text-align: center;
+    cursor: pointer;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 1.1s var(--ease-fade);
+}
+
+.is-about .about { opacity: 1; pointer-events: auto; }
+
+.about__inner {
+    width: min(450px, 100%);   /* honest.fi text measure */
+    cursor: auto;
+    translate: 0 calc(var(--pull, 0) * -1px);   /* about copy lifts 1px per pull unit (up to 28px) */
+    transition: translate 0.7s var(--ease-out);
+}
+
+.about__lede,
+.about__meta {
+    text-shadow: var(--text-glow);
+    margin: 0 0 1em;
+    font-family: var(--font-serif);
+    font-weight: 400;
+    /* honest.fi reference: 15px / 135% / -0.15px letter-spacing */
+    font-size: 15px;
+    line-height: 135%;
+    letter-spacing: -0.01em;
+    color: rgba(245, 247, 250, 0.92);
+}
+
+.about__accent {
+    font-weight: 600;
+    color: var(--text);
+}
+
+.about a,
+.media-layer__caption a {
+    color: inherit;
+    text-decoration: underline;
+    text-decoration-thickness: 1px;
+    text-underline-offset: 3px;
+    text-decoration-color: rgba(245, 247, 250, 0.45);
+    transition: text-decoration-color 200ms ease;
+}
+
+.about a:hover { text-decoration-color: var(--accent-ice); }
+.about a:focus-visible {
+    text-decoration-color: var(--accent-ice);
+    outline: 1px solid var(--accent-ice);
+    outline-offset: 3px;
+    border-radius: 2px;
+}
+
+/* ── "my email" hover ─────────────────────────────────────────────────────
+   Typographic hover only: the 1px underline thickens to 2px and brightens, the
+   word warms to ice, spreads a fraction and picks up the same glow as the rest
+   of the copy. Tweak: 0.45s/0.55s = speed, --accent-ice = hover colour,
+   0.02em = how far the letters spread. */
+.about .email-link {
+    position: relative;
+    display: inline-block;
+    /* `.about a` sets a native underline at higher specificity, so match it here */
+    text-decoration: none;                  /* replaced by the line below */
+    text-decoration-thickness: 0;
+    transition:
+        color 0.35s var(--ease-out),
+        letter-spacing 0.55s var(--ease-out-expo),
+        text-shadow 0.4s var(--ease-out);
+}
+
+.about .email-link::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: -1px;
+    height: 1px;
+    background: currentColor;
+    opacity: 0.45;                          /* faint at rest, like the other links */
+    transition:
+        height 0.3s var(--ease-out),
+        opacity 0.3s var(--ease-out),
+        background-color 0.3s var(--ease-out);
+}
+
+@media (hover: hover) {
+    .about .email-link:hover {
+        color: var(--accent-ice);
+        letter-spacing: 0.02em;
+        text-shadow: 0 0 18px color-mix(in srgb, currentColor 45%, transparent);
+    }
+    .about .email-link:hover::after {
+        height: 2px;
+        opacity: 1;
+        background-color: var(--accent-ice);
+    }
+}
+
+/* Keyboard focus gets the same treatment */
+.about .email-link:focus-visible {
+    color: var(--accent-ice);
+    letter-spacing: 0.02em;
+    outline: none;
+    text-shadow: 0 0 18px color-mix(in srgb, currentColor 45%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .about .email-link,
+    .about .email-link::after { transition: color 0.2s linear, background-color 0.2s linear; }
 }
 
 
-header {
-	font-family: 'Montserrat Alternates', sans-serif;
-	padding: 20px;
-	padding-top: 30px;
-	text-align: center;
+/* Kill pull transitions for one frame when resetting --pull instantly */
+.is-pull-reset .media-layer__caption,
+.is-pull-reset .media-layer__caption p,
+.is-pull-reset .media-layer__entries,
+.is-pull-reset .media-layer__meta,
+.is-pull-reset .about__inner,
+.is-pull-reset .close-btn::before,
+.is-pull-reset .close-btn__icon {
+    transition: none;
 }
 
-h1{
-	margin: 0;
+/* ==========================================================================
+   Reveal (detail caption + about copy) — replayed on every open
+   ========================================================================== */
+.reveal { opacity: 0; }
+
+.reveal.reveal-play {
+    animation:
+        reveal-scale 2s var(--ease-reveal) forwards,    /* fade + slide-up length */
+        reveal-blur  2s var(--ease-reveal) backwards;   /* unblur length */
 }
 
-h3{
-	margin: 10px;
+/* Stagger: when each text block starts revealing after opening */
+.about__lede.reveal-play    { animation-delay: 0.5s; }
+.about__meta.reveal-play    { animation-delay: 0.7s; }
+
+.media-layer__caption p.reveal-play { animation-delay: 0.5s; }
+.media-layer__entries.reveal-play   { animation-delay: 0.65s; }
+.media-layer__meta.reveal-play      { animation-delay: 0.75s; }
+
+/* ==========================================================================
+   Keyframes
+   ========================================================================== */
+/* Load-in for name + list rows. 0.6em = how far below they start */
+@keyframes rise-in {
+    from { opacity: 0; transform: translateY(0.6em); }
+    to   { opacity: 1; transform: none; }
 }
 
-nav ul {
-	margin: 0;
-	padding: 0;
-	list-style: none;
+/* Caption / about reveal. 10px = starting offset below final position */
+@keyframes reveal-scale {
+    0%   { opacity: 0; transform: translate3d(0, 10px, 0); }
+    100% { opacity: 1; transform: none; }
 }
 
-nav li {
-	display: inline-block;
-	margin-right: 20px;
+/* Starting blur for every rise/reveal; 0px disables the blur effect */
+@keyframes reveal-blur {
+    0%   { filter: blur(6px); }
+    100% { filter: blur(0); }
 }
 
-nav li:last-child {
-	margin-right: 0;
-}
+/* ==========================================================================
+   Reduced motion
+   ========================================================================== */
+@media (prefers-reduced-motion: reduce) {
+    .fixed-label,
+    .vignette,
+    .media-stack,
+    .media-layer,
+    .media-layer__frame,
+    .media-layer__caption,
+    .list-mask,
+    .list__item,
+    .about-glass,
+    .about,
+    .close-btn {
+        transition: none;
+    }
 
-nav a {
-	color: #A5D7E8;
-	text-decoration: none;
-	font-weight: bold;
-	font-size: 18px;
-}
+    .list__item-inner,
+    .fixed-label__btn > span,
+    .reveal {
+        opacity: 1;
+        transform: none;
+        filter: none;
+        animation: none;
+    }
 
-.wrapper {
-	font-family: 'Montserrat', sans-serif;
-	display: flex;
-	flex-direction: column;
-	justify-content: center;
-	align-items: center;
-	/* border: red 1px solid; */
-	text-align: center;
-	margin: auto;
-	padding: 20px;
-	height: 80vh;
-	color: white;
-}
-
-.socials{
-	/* border: red 1px solid; */
-	text-align: justify;
-}
-
-.fa-brands{
-	padding-top: 25px;
-	padding-left: 15px;
-	padding-right: 15px;
-}
-
-.nav-content{
-	animation: transitionIn 0.50s;
-}
-
-.content{
-	animation: transitionIn 0.7s;
-}
-
-.socials{
-	animation: transitionIn2 0.9s;
-}
-
-span.holder-content.first{
-	color: #A5D7E8;
-}
-
-span.holder-content.third{
-	color: #c5eefc
-}
-
-@keyframes gradient {
-	0% {
-		background-position: 0% 50%;
-	}
-
-	50% {
-		background-position: 100% 50%;
-	}
-
-	100% {
-		background-position: 0% 50%;
-	}
-}
-
-@keyframes transitionIn {
-	from {
-		opacity: 0;
-		transform: translateY(-15%);
-	}
-
-	to {
-		opacity: 1;
-		transform: translateY(0);
-	}
-}
-
-@keyframes transitionIn2 {
-	0% {
-		opacity: 0;
-		transform: translateY(-50%);
-	}
-
-	50%{
-		opacity: 0;
-		transform: translateY(-25%);
-	}
-
-	100% {
-		opacity: 1;
-		transform: translateY(0);
-	}
+    .is-glowing .glow-blob { animation: none; }
+    .grain::before { animation: none; }
+    .media-stack { scale: 1; }
 }
