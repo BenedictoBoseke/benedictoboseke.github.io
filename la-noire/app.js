@@ -4,6 +4,8 @@
 // ---------- Tweakables ----------
 const STORAGE_KEY = 'lanoire-map:v1';            // don't rename: everyone's saved progress is under this key
 const BACKUP_KEY = 'lockhart:backups';
+const ONLINE_KEY = 'lockhart:online';
+const SAVE_URL = 'https://vuln.clutchone.uk/lockhart/v1/save';      // online saves: the small service on the WYSE PC (project lockhart-saves)
 const KEEP_BACKUPS = 12;          // how many earlier saves to keep
 const LIVE_URL = 'https://benedictoboseke.github.io/la-noire/';
 const PIN_W = 32;                 // pin width in px (height follows)
@@ -113,6 +115,7 @@ const plural = (cat) => PLURAL[cat.title] || cat.title;
 const stored = (key) => { try { return JSON.parse(localStorage.getItem(key)); } catch { return null; } };      // null = nothing there, damaged or blocked
 const toFound = (ids) => Object.fromEntries(ids.filter((id) => locById.has(+id)).map((id) => [id, true]));
 let backups = stored(BACKUP_KEY) || [];                     // newest first: { at, why, ids }
+const hadState = !!stored(STORAGE_KEY)?.found;
 const state = (() => {
     const s = stored(STORAGE_KEY);
     const seed = window.PROGRESS_SEED?.locations || {};
@@ -124,11 +127,10 @@ const state = (() => {
         closed: !!s?.closed,
         tint: s?.tint ?? COLORED_GLASS,
         savedAt: s?.savedAt || 0,                          // when progress last changed
-        syncedAt: s?.syncedAt || 0,                        // the savedAt that is in the save file
         day: s?.day || '',                                 // last day an automatic earlier save was made
     };
 })();
-const saveFile = { can: 'showSaveFilePicker' in window, handle: null, mode: 'off', busy: false, timer: 0 };      // mode: off, on, ask (needs permission), gone
+let onlineState = 'new';                                    // new, busy, ok, wait (can't reach the server)
 let saveFailed = false;
 const save = () => {
     let failed = false;
@@ -451,113 +453,111 @@ function replaceProgress(next, msg, why) {
 }
 
 // ---------- Keeping progress safe ----------
-// 1. Every change goes to this browser's storage (save, above).
-// 2. Earlier saves: a copy each day, and before anything that replaces your progress.
-// 3. Save file (Chrome and Edge on a computer): a real file, rewritten on every change.
-// 4. Save link: all progress packed into a web address, for phones and other browsers.
+// All of this happens by itself. After every change:
+// 1. this browser's storage is updated at once (save, above),
+// 2. the online copy follows a moment later (syncOnline). No connection? It catches up later.
+// Linked devices share one online copy. Changes made on both sides are combined, so no find gets lost.
+// Earlier saves: a copy each day, and before anything that replaces your progress.
 const samePlaces = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 const foundIds = () => Object.keys(state.found).map(Number).sort((a, b) => a - b);
+const seedIds = Object.keys(window.PROGRESS_SEED?.locations || {}).map(Number).filter((id) => locById.has(id) && window.PROGRESS_SEED.locations[id]).sort((a, b) => a - b);
 function keep(why) {
     const ids = foundIds(); backups = stored(BACKUP_KEY) || backups;
     if (!ids.length || (backups[0] && samePlaces(backups[0].ids, ids))) return;
     backups = [{ at: Date.now(), why, ids }, ...backups].slice(0, KEEP_BACKUPS);
     try { localStorage.setItem(BACKUP_KEY, JSON.stringify(backups)); } catch { /* save() reports it */ }
 }
-// Another tab changed something: follow along, so an old tab can't overwrite newer progress
+function follow(s) {                                        // another tab saved something newer
+    Object.assign(state, { found: s.found, savedAt: s.savedAt || 0, day: s.day || '' });
+    redraw(); if (view().name !== 'home') renderBody({ keep: true });
+}
 addEventListener('storage', (e) => {
     if (e.key === BACKUP_KEY) backups = stored(BACKUP_KEY) || backups;
+    if (e.key === ONLINE_KEY) renderSaved();
     const s = e.key === STORAGE_KEY && stored(STORAGE_KEY);
-    if (!s?.found) return;
-    Object.assign(state, { found: s.found, savedAt: s.savedAt || 0, syncedAt: s.syncedAt || 0, day: s.day || '' });
-    redraw(); if (view().name !== 'home') renderBody({ keep: true });
+    if (s?.found) follow(s);
 });
 
-const packFile = (extra) => JSON.stringify({ app: 'lockhart', ...extra, savedAt: state.savedAt, locations: state.found }, null, 1);
-function readFile(text) {                                   // also reads MapGenie exports and older exports from here
-    const json = JSON.parse(text), src = json.locations || json.found || json;
-    return { found: toFound(Object.keys(src).filter((k) => src[k])), savedAt: +json.savedAt || 0, autosave: json.app === 'lockhart' && !!json.autosave };
-}
-// The browser can remember which file it was, but only in this small database
-const kept = (mode, run) => new Promise((done, fail) => {
-    const open = indexedDB.open('lockhart', 1);
-    open.onupgradeneeded = () => open.result.createObjectStore('kv');
-    open.onerror = () => fail(open.error);
-    open.onsuccess = () => {
-        const t = open.result.transaction('kv', mode), r = run(t.objectStore('kv'));
-        t.oncomplete = () => { open.result.close(); done(r.result); };
-        t.onabort = () => { open.result.close(); fail(t.error); };
-    };
-});
-function setFileMode(mode) { saveFile.mode = mode; renderSaved(); }
-function syncSoon() { clearTimeout(saveFile.timer); if (saveFile.mode === 'on') saveFile.timer = setTimeout(syncFile, 400); }
-async function syncFile() {
-    if (saveFile.mode !== 'on' || saveFile.busy) return;
-    const handle = saveFile.handle; saveFile.busy = true;
+// What this browser knows about its online copy: { key, rev, base, off, drop }
+// key: the random code it is stored under. rev, base: version number and finds when both sides last agreed.
+// off: switched off in the menu. drop: an online copy that still has to be deleted.
+const online = () => stored(ONLINE_KEY) || {};
+function setOnline(m) { try { localStorage.setItem(ONLINE_KEY, JSON.stringify(m)); return true; } catch { return false; } }
+const newKey = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(16)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const sync = { timer: 0, busy: false, again: false, fails: 0, at: 0 };
+function setOnlineState(s) { onlineState = s; renderSaved(); }
+function syncSoon(ms = 1200) { clearTimeout(sync.timer); if (!online().off) setOnlineState('busy'); sync.timer = setTimeout(syncOnline, ms); }
+async function syncOnline() {
+    clearTimeout(sync.timer); sync.timer = 0;
+    if (sync.busy) { sync.again = true; return; }
+    sync.busy = true;
     try {
-        const text = await (await handle.getFile()).text();
-        let there = null; try { there = readFile(text); } catch { /* new or damaged file: write a fresh one */ }
-        if (saveFile.handle !== handle) return;
-        if (there && there.savedAt !== state.syncedAt) {    // the file was changed somewhere else, such as another computer
-            const both = state.savedAt > state.syncedAt, before = foundIds();      // changed here too: keep everything found in either
-            keep('Before loading the save file');
-            state.found = both ? { ...there.found, ...state.found } : there.found;
-            state.savedAt = both ? Date.now() : there.savedAt;
-            if (!samePlaces(before, foundIds())) { redraw(); if (view().name !== 'home') renderBody({ keep: true }); toast(`Save file loaded: ${foundIds().length} found`); }
-        }
-        if (!state.savedAt) state.savedAt = Date.now();
-        const stamp = state.savedAt;
-        if (there?.savedAt !== stamp) { const body = packFile({ autosave: true }), out = await handle.createWritable(); await out.write(body); await out.close(); }
-        if (saveFile.handle !== handle) return;
-        state.syncedAt = stamp; save();
-    } catch (e) {
-        if (saveFile.handle === handle) fileTrouble(e.name === 'NotFoundError' ? 'gone' : 'ask');
-    } finally { saveFile.busy = false; if (saveFile.mode === 'on' && state.savedAt !== state.syncedAt) syncSoon(); }
+        // one tab at a time, so two tabs can't answer each other
+        await (navigator.locks ? navigator.locks.request('lockhart-online', syncNow) : syncNow());
+        sync.fails = 0; sync.at = Date.now(); setOnlineState(online().key ? 'ok' : 'new');
+    } catch {                                               // no connection, or the server is off: try again, less and less often
+        setOnlineState('wait'); clearTimeout(sync.timer); sync.timer = setTimeout(syncOnline, Math.min(300000, 5000 * 2 ** sync.fails++));
+    } finally { sync.busy = false; if (sync.again) { sync.again = false; syncSoon(300); } }
 }
-function fileTrouble(mode) {
-    setFileMode(mode);
-    if (mode === 'gone') toast('Your save file was moved or deleted', startFile, 'New file'); else toast('Your save file needs reconnecting', reconnectFile, 'Reconnect');
+async function askServer(method, key, body) {
+    const r = await fetch(SAVE_URL, { method, credentials: 'omit', keepalive: true, signal: AbortSignal.timeout(15000), headers: { Authorization: `Bearer ${key}`, ...(body && { 'Content-Type': 'application/json' }) }, body: body && JSON.stringify(body) });      // keepalive: finishes even if the page is closed
+    const got = r.status === 204 ? null : await r.json();
+    if (method === 'DELETE' ? r.status === 204 : method === 'PUT' ? r.status === 409 || r.ok : r.ok || got.error === 'no save') return { status: r.status, got };
+    throw new Error(`save server says ${r.status}`);
 }
-async function linkFile(handle, syncedAt) {
-    saveFile.handle = handle; state.syncedAt = syncedAt; save(); setFileMode('on');
-    await kept('readwrite', (kv) => kv.put(handle, 'file')).catch(() => {});
-    await syncFile();
+async function syncNow(create) {
+    const newest = stored(STORAGE_KEY); if (newest?.found && newest.savedAt !== state.savedAt) follow(newest);
+    let m = online();
+    if (m.drop) { await askServer('DELETE', m.drop); m = { off: online().off }; setOnline(m); }
+    if (m.off || saveFailed) return;
+    if (!m.key) {
+        if (create !== true && !state.savedAt && samePlaces(foundIds(), seedIds)) return;      // just looking around: nothing to keep yet
+        m = { key: newKey(), rev: 0, base: [] }; if (!setOnline(m)) return;
+    }
+    let agreed = false;
+    for (let i = 0; i < 8; i++) {
+        const ids = foundIds(), send = !m.rev || !samePlaces(ids, m.base);
+        if (!send && agreed) return;
+        const { status, got } = send ? await askServer('PUT', m.key, { base: m.rev, found: ids }) : await askServer('GET', m.key);
+        if (online().key !== m.key) return;                 // linked to another copy or switched off in the meantime
+        if (status === 200 && send) m = { ...m, rev: got.rev, base: ids };
+        else if (status === 404) { m = { ...m, rev: 0, base: [] }; continue; }      // the server lost it: put it back
+        else if (got.rev !== m.rev || !samePlaces(got.found, m.base)) m = combine(m, got);
+        agreed = true; setOnline(m);
+    }
+    syncSoon(3000);
 }
-async function startFile() {
-    try { await linkFile(await showSaveFilePicker({ suggestedName: 'lockhart-progress.json', types: FILE_TYPES }), 0); if (saveFile.mode === 'on') toast(`Saving to ${saveFile.handle.name}`); }
-    catch (e) { if (e.name !== 'AbortError') toast("Couldn't save to that file"); }
+function combine(m, got) {                                  // their changes and ours since both sides last agreed
+    const before = foundIds(), here = new Set(before), base = new Set(m.base), there = got.found.filter((id) => locById.has(id));
+    const next = toFound([...there.filter((id) => here.has(id) || !base.has(id)), ...before.filter((id) => !base.has(id))]);
+    if (before.some((id) => !next[id])) keep('Before a change from another device');
+    state.found = next;
+    if (!samePlaces(before, foundIds())) { state.savedAt = Date.now(); save(); redraw(); if (view().name !== 'home') renderBody({ keep: true }); toast(`Updated from your other device: ${foundIds().length} found`); }
+    return { ...m, rev: got.rev, base: there };
 }
-async function reconnectFile() {
-    try { if (await saveFile.handle.requestPermission({ mode: 'readwrite' }) === 'granted') { setFileMode('on'); await syncFile(); } } catch { /* still asks next time */ }
-}
-function stopFile() {
-    clearTimeout(saveFile.timer); saveFile.handle = null; state.syncedAt = 0; save(); setFileMode('off');
-    kept('readwrite', (kv) => kv.delete('file')).catch(() => {});
-}
-const FILE_TYPES = [{ description: 'Lockhart progress', accept: { 'application/json': ['.json'] } }];
-async function findFile() {                                 // on every visit: pick up the file from last time
-    const handle = saveFile.can && await kept('readonly', (kv) => kv.get('file')).catch(() => null);
-    if (!handle || saveFile.handle) return;
-    saveFile.handle = handle;
-    const allowed = await handle.queryPermission({ mode: 'readwrite' }).catch(() => 'prompt');
-    if (allowed === 'granted') { setFileMode('on'); syncFile(); } else fileTrouble('ask');
-}
-document.addEventListener('visibilitychange', () => { if (!document.hidden) syncFile(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden ? sync.timer : Date.now() - sync.at > 3000) syncOnline(); });      // leaving: finish what's waiting. Coming back: look for news
+addEventListener('online', () => syncOnline());
 
-// Save link: the gaps between the numbers of the found places, packed into letters
-function packLink() {
-    const bytes = []; let last = 0;
-    for (const id of foundIds()) { let gap = id - last; last = id; while (gap > 127) { bytes.push(gap % 128 + 128); gap = Math.floor(gap / 128); } bytes.push(gap); }
-    return `${LIVE_URL}#save=1.${btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')}`;
+// Linking: the other device gets the key through a link or QR code
+async function linkUrl() { if (!online().key) await syncNow(true); return `${LIVE_URL}#sync=${online().key}`; }
+function linkDevice(key) {
+    if (online().key === key) return toast('This device is already linked');
+    if (state.savedAt && !confirm(`Link this device?\n\nThe ${foundIds().length} places found here are combined with the ones on your other device.`)) return;
+    keep('Before linking a device');
+    setOnline({ key, rev: 0, base: foundIds().filter((id) => seedIds.includes(id)) });      // the starting list doesn't count as found by you
+    syncOnline().then(() => toast(onlineState === 'ok' ? `Linked: ${foundIds().length} found` : "Linked. It loads as soon as there's a connection"));
 }
+// Older save links, with the progress itself packed inside, still open
 function readLink(code) {
     const ids = []; let last = 0, gap = 0, unit = 1;
     for (const c of atob(code.replace(/-/g, '+').replace(/_/g, '/'))) { const b = c.charCodeAt(0); gap += b % 128 * unit; unit *= 128; if (b < 128) { last += gap; ids.push(last); gap = 0; unit = 1; } }
     return toFound(ids);
 }
 function openLink() {
-    const code = location.hash.match(/^#save=1\.([\w-]+)$/)?.[1];
+    const [, kind, code] = location.hash.match(/^#(sync=|save=1\.)([\w-]+)$/) || [];
     if (!code) return;
     history.replaceState(history.state, '', location.pathname + location.search);
+    if (kind === 'sync=') return code.length === 22 ? linkDevice(code) : toast('That link is incomplete');
     let next = {}; try { next = readLink(code); } catch { /* cut-off link */ }
     const n = Object.keys(next).length;
     if (!n) return toast('That save link is incomplete');
@@ -566,14 +566,28 @@ function openLink() {
 }
 addEventListener('hashchange', openLink);
 
+const packFile = () => JSON.stringify({ app: 'lockhart', savedAt: state.savedAt, locations: state.found }, null, 1);
+function readFile(text) {                                   // also reads MapGenie exports and older files from here
+    const json = JSON.parse(text), src = json.locations || json.found || json;
+    return toFound(Object.keys(src).filter((k) => src[k]));
+}
+
 function renderSaved() {
-    const bad = saveFailed || saveFile.mode === 'ask' || saveFile.mode === 'gone';
-    $('#saved').classList.toggle('is-bad', bad);
-    const text = saveFailed ? "This browser isn't saving. Export a copy to keep your progress." : { off: 'Saved in this browser.', on: `Saved in this browser and in ${saveFile.handle?.name}.`, ask: 'Saved in this browser. Your save file needs reconnecting.', gone: 'Saved in this browser. Your save file was moved or deleted.' }[saveFile.mode];
+    const off = !!online().off, text = saveFailed ? "This browser isn't saving. Export a copy to keep your progress." : off ? 'Saved in this browser only.'
+        : { new: 'Everything you mark is saved for you.', busy: 'Saving…', ok: 'Saved online and in this browser.', wait: "Saved in this browser. The online copy can't be reached and will catch up." }[onlineState];
+    $('#saved').classList.toggle('is-bad', saveFailed);
     if ($('#saved').textContent !== text) $('#saved').textContent = text;
-    $('#autosave').hidden = !saveFile.can;
-    $('#autosave').setAttribute('aria-checked', String(saveFile.mode === 'on'));
-    $('#autosave span').textContent = saveFile.mode === 'ask' ? 'Reconnect save file' : 'Save to a file';
+    $('#online').setAttribute('aria-checked', String(!off)); $('#link').hidden = off || saveFailed;
+}
+async function renderLink(open) {
+    $('#link').setAttribute('aria-expanded', String(open)); $('#link-box').hidden = !open;
+    if (!open) return;
+    try {
+        const url = await linkUrl();
+        if (!window.qrcode) await new Promise((done, fail) => document.head.append(el('script', { src: 'lib/qrcode.js', onload: done, onerror: fail })));
+        const qr = qrcode(0, 'M'); qr.addData(url); qr.make();
+        $('#qr').innerHTML = qr.createSvgTag({ scalable: true, margin: 0 });
+    } catch { $('#link-box').hidden = true; $('#link').setAttribute('aria-expanded', 'false'); toast("Can't reach the online copy right now"); }
 }
 function renderSaves(open) {
     $('#earlier').setAttribute('aria-expanded', String(open)); $('#saves').hidden = !open;
@@ -1351,13 +1365,19 @@ function setSnap(s) {
 addEventListener('resize', () => setSnap(snap));
 
 // ---------- Menu ----------
-function setMenu(open) { $('#menu').hidden = !open; $('#menu-btn').setAttribute('aria-expanded', String(open)); disarm(); renderSaves(false); renderSaved(); if (open) $('#menu button:not([hidden])').focus({ preventScroll: true }); }
+function setMenu(open) { $('#menu').hidden = !open; $('#menu-btn').setAttribute('aria-expanded', String(open)); disarm(); renderSaves(false); renderLink(false); renderSaved(); if (open) $('#menu button:not([hidden])').focus({ preventScroll: true }); }
 const disarm = () => { $('#clear').classList.remove('is-armed'); $('#clear span').textContent = 'Clear progress'; };
 $('#menu-btn').onclick = () => setMenu($('#menu').hidden);
 document.addEventListener('pointerdown', (e) => { if (!$('#menu').hidden && !e.target.closest('#menu, #menu-btn')) setMenu(false); });
 $('#tint').onclick = () => { state.tint = !state.tint; save(); paintGlass(); };      // the menu stays open, so you can compare
-$('#autosave').onclick = () => (saveFile.mode === 'on' ? stopFile() : saveFile.mode === 'ask' ? reconnectFile() : startFile());
-$('#save-link').onclick = () => { const url = packLink(); (navigator.clipboard?.writeText(url) ?? Promise.reject()).then(() => { setMenu(false); toast('Save link copied. Open it on another device to load this progress'); }).catch(() => prompt('Copy this link:', url)); };
+$('#online').onclick = () => {
+    const m = online();
+    if (m.off) { setOnline(m.drop ? { drop: m.drop } : {}); syncOnline(); return; }
+    if (!confirm('Turn off online saving?\n\nYour online copy is deleted. Progress stays in this browser, and linked devices keep their own.')) return;
+    setOnline({ off: true, ...((m.key || m.drop) && { drop: m.key || m.drop }) }); renderLink(false); syncOnline();
+};
+$('#link').onclick = () => renderLink($('#link-box').hidden);
+$('#copy-link').onclick = async () => { const url = await linkUrl(); try { await navigator.clipboard.writeText(url); setMenu(false); toast('Link copied. Open it on your other device'); } catch { prompt('Copy this link:', url); } };
 $('#earlier').onclick = () => renderSaves($('#saves').hidden);
 $('#export').onclick = () => {
     const url = URL.createObjectURL(new Blob([packFile()], { type: 'application/json' }));
@@ -1366,24 +1386,11 @@ $('#export').onclick = () => {
 };
 $('#import').addEventListener('change', async (e) => {
     const file = e.target.files[0]; e.target.value = '';
-    if (file) importText(await file.text());
-});
-function importText(text) {
+    if (!file) return;
     setMenu(false);
-    let got = null; try { got = readFile(text); } catch { /* not one of ours */ }
-    const n = got ? Object.keys(got.found).length : 0;
-    if (!n) return void toast('That file has no Lockhart progress in it');
-    replaceProgress(got.found, `Imported ${n} found locations`, 'Before an import');
-    return got;
-}
-// Where the browser allows it, importing a save file also goes back to saving into it
-if (saveFile.can) $('#import').addEventListener('click', async (e) => {
-    e.preventDefault();
-    try {
-        const [handle] = await showOpenFilePicker({ types: FILE_TYPES }), got = importText(await (await handle.getFile()).text());
-        if (!got?.autosave || (saveFile.handle && await saveFile.handle.isSameEntry(handle) && saveFile.mode === 'on')) return;
-        if (await handle.requestPermission({ mode: 'readwrite' }) === 'granted') { await linkFile(handle, got.savedAt); if (saveFile.mode === 'on') toast(`Loaded, and saving to ${handle.name} again`); }
-    } catch (err) { if (err.name !== 'AbortError') toast("Couldn't open that file"); }
+    let next = {}; try { next = readFile(await file.text()); } catch { /* not one of ours */ }
+    const n = Object.keys(next).length;
+    if (n) replaceProgress(next, `Imported ${n} found locations`, 'Before an import'); else toast('That file has no Lockhart progress in it');
 });
 $('#clear').onclick = () => {
     if (!$('#clear').classList.contains('is-armed')) { $('#clear').classList.add('is-armed'); $('#clear span').textContent = 'Tap again to clear'; return; }
@@ -1403,7 +1410,9 @@ document.body.classList.toggle('is-panel-closed', state.closed);
 setSnap('half');
 render();
 map.setPadding(pad());
-renderSaved(); openLink(); findFile();
+if (!hadState && online().key) setOnline({ ...online(), rev: 0, base: foundIds() });      // progress here got lost or damaged: take the online copy, don't overwrite it
+renderSaved(); openLink(); syncOnline();
+indexedDB.deleteDatabase('lockhart');                       // left over from the old "Save to a file"
 if (address.has('fps')) {                                     // add ?fps to the address: shows how smooth this device really runs it
     const box = el('div', { style: 'position:fixed;z-index:99;left:8px;top:45%;padding:6px 10px;border-radius:8px;background:#000c;color:#fff;font:600 13px/1.4 monospace;white-space:pre;pointer-events:none' }); document.body.append(box);
     let from = performance.now(), last = from, n = 0, slow = 0;
