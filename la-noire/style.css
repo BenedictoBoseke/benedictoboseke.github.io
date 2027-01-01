@@ -299,8 +299,8 @@ body:not(.is-panel-closed) .reopen { display: none; }
     .ctl .zoom { display: none; }                      /* pinch does this on phones */
     .note { bottom: 12px; left: 12px; transform: translateY(calc(-1 * var(--sheet))); padding: 0 16px; }
     .is-full .note { display: none; }
-    .is-full .ctl { opacity: 0; pointer-events: none; }
-    .maplibregl-ctrl-bottom-right { bottom: 0; right: 60px; transform: translateY(calc(-1 * var(--sheet))); }
+    .is-full .ctl, .is-full .maplibregl-ctrl-bottom-right { opacity: 0; pointer-events: none; }
+    .maplibregl-ctrl-bottom-right { bottom: 0; right: 60px; transform: translateY(calc(-1 * var(--sheet))); transition: opacity var(--t-fast); }
     .toast { bottom: auto; top: 120px; transform: translate(-50%, -190px); }
     .photos { --photo-h: 132px; }                      /* half-open sheet: leaves room for the directions */
     .is-full .photos { --photo-h: 210px; }
