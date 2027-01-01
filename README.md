@@ -1,13 +1,13 @@
 # benedictoboseke.github.io
 
-Personal website for **Benedicto Boseke — Security Engineer**.
+Personal website for **Benedicto Ruatta**.
 
 ## Structure
 
 - `index.html` — Page layout, fixed top-center identity header, About overlay, and Detail view.
 - `style/home.css` — Dark atmospheric styling, typography, and view transitions.
 - `script/main.js` — Section data (`PORTFOLIO_SECTIONS`), glow colours, and view state handling.
-- `asset/` — Favicons, web manifest, and `asset/video/` background clips.
+- `asset/` — Favicons, web manifest, `asset/fonts/` (Montserrat and Newsreader, Latin letters, weights 400 to 600) and `asset/video/` background clips with WebP stills.
 - `la-noire/` — Lockhart, an L.A. Noire interactive map at `/la-noire/`: `index.html`, `style.css` (colours and sizes at the top) and `app.js` (pin colours, glass and zoom settings at the top). `data/` holds the MapGenie map snapshot and the photo list, `img/` the L.A. Noire Wiki pictures, `lib/` local copies of MapLibre and markdown-it. Map tiles and fonts load from their CDNs. Progress is stored in the browser's localStorage, seeded once from `data/progress-seed.js`, with up to 12 earlier saves to go back to. After every change it is also saved online under a random code (service `lockhart-saves` on the WYSE PC, address `SAVE_URL` in `app.js`), and devices linked from the menu share that copy. It can be exported/imported as JSON (`{ "locations": { "<id>": true } }`).
 
 ## Updating Content & Background Glow
@@ -22,3 +22,5 @@ Personal website for **Benedicto Boseke — Security Engineer**.
 ## Motion
 
 Modelled on honest.fi: boot push-in and staggered rise/unblur, scroll-centred list with snap, hover override and mouse drag-with-momentum, per-section crossfading glow backgrounds, reveal-on-open captions, blur-out close sequence, wheel/swipe pull-to-close (`--pull`), and a frosted About overlay. All of it respects `prefers-reduced-motion`.
+
+Phones and tablets get the same look with less drawing: no film grain, no colour filter on the clips, and About uses one small blurred picture instead of live frosted glass (`LIGHT` in `script/main.js`, and the matching block near the end of `style/home.css`). The glow blur is worked out once on every device (`paintGlow`).

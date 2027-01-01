@@ -8,8 +8,8 @@
  *   glow:     ['#8fd3ef', '#0b5fa8', '#6e2442']  fallback / underlay light
  *   video:    'asset/video/clip.mp4'             landscape / desktop clip
  *   videoPortrait: 'asset/video/clip-vertical.mp4'  optional portrait cut for phones
- *   poster:   'asset/video/clip.jpg'             still shown until the clip paints
- *   posterPortrait: 'asset/video/clip-vertical.jpg'  still for the portrait cut
+ *   poster:   'asset/video/clip.webp'            still shown until the clip paints
+ *   posterPortrait: 'asset/video/clip-vertical.webp'  still for the portrait cut
  *   images:   ['a.jpg', ...]                     optional hard-cut slideshow
  *   bright:   true                               dims the background in detail view
  *
@@ -43,8 +43,8 @@ const PORTFOLIO_SECTIONS = [
         glow: ['#46d6ab', '#1b74d2', '#0b3c58'],
         video: 'asset/video/helios-one.mp4',                       // 16:9 landscape cut
         videoPortrait: 'asset/video/helios-one-vertical.mp4',      // 9:16 cut for phones
-        poster: 'asset/video/helios-one.jpg',
-        posterPortrait: 'asset/video/helios-one-vertical.jpg',
+        poster: 'asset/video/helios-one.webp',
+        posterPortrait: 'asset/video/helios-one-vertical.webp',
         bright: true,                            // light footage: dim more in detail view
         lead: 'Real-time vulnerability & threat intelligence tracker, gathering the latest CVEs, KEV (Known Exploited Vulnerabilities) and news throughout countries. Still in development with further features and improvements to come'
     },
@@ -55,8 +55,8 @@ const PORTFOLIO_SECTIONS = [
         glow: ['#fbb041', '#7a3b1d', '#1f3a4d'],
         video: 'asset/video/la-noire.mp4',                         // screen recording of the map
         videoPortrait: 'asset/video/la-noire-vertical.mp4',        // 9:16 cut for phones
-        poster: 'asset/video/la-noire.jpg',
-        posterPortrait: 'asset/video/la-noire-vertical.jpg',
+        poster: 'asset/video/la-noire.webp',
+        posterPortrait: 'asset/video/la-noire-vertical.webp',
         lead: 'had an itch about good and creative visual designs i found across the internet, so I use this website as a playground to scratch that itch. This also happens to be a collectible tracker for the game L.A. Noire by Rockstar Games'
     }
 ];
@@ -79,6 +79,7 @@ const LAYER_FADE_OUT_MS    = 1100;  // how long the outgoing glow keeps drifting
 const DRAG_GLIDE_MS        = 220;   // momentum after mouse-drag release (higher = flings further)
 const DRAG_RELEASE_IDLE_MS = 80;    // release after holding still = no momentum
 const DRAG_MAX_VELOCITY    = 2;     // px/ms clamp for momentum
+const VIDEO_DWELL_MS       = 200;   // stay on a row this long before its video downloads (flicking past costs nothing)
 
 /* ── DOM ───────────────────────────────────────────────────────────────── */
 const body         = document.body;
@@ -91,6 +92,7 @@ const closeBtn     = document.getElementById('close-btn');
 
 const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 const canHover      = window.matchMedia('(hover: hover)').matches;
+const LIGHT         = window.matchMedia('(pointer: coarse), (max-width: 820px)');   // phones and tablets; same query as in home.css
 
 /* ── Build list rows + media layers from data ─────────────────────────── */
 function el(tag, className, html) {
@@ -153,7 +155,7 @@ function buildLayer(section) {
             poster.className = 'media-layer__poster-img';
             poster.dataset.srcLandscape = section.poster;
             poster.dataset.srcPortrait = section.posterPortrait || '';
-            poster.src = wantedPoster(poster);
+            poster.decoding = 'async';           // src is set later, see loadPoster
             poster.alt = '';
             poster.draggable = false;
             frame.appendChild(poster);
@@ -179,7 +181,8 @@ function buildLayer(section) {
         const colours = section.glow || DEFAULT_GLOW;
         ['a', 'b', 'c'].forEach((slot, i) => {
             const blob = el('div', `glow-blob glow-blob--${slot}`);
-            if (colours[i]) blob.style.setProperty('--c', colours[i]);
+            blob.dataset.colour = colours[i] || DEFAULT_GLOW[i];
+            blob.appendChild(el('canvas', 'glow-blob__light'));
             glow.appendChild(blob);
         });
         frame.appendChild(glow);
@@ -232,6 +235,56 @@ const items       = Array.from(list.querySelectorAll('.list__item'));
 const layers      = Array.from(mediaStack.querySelectorAll('.media-layer'));
 const layerByWork = new Map(layers.map((layer) => [layer.dataset.work, layer]));
 
+/* ── Glow pictures ────────────────────────────────────────────────────────
+   Each blob is a colour that fades out towards its edge, then blurred. That
+   result is always round, so it is enough to work out its strength from the
+   centre outwards once, and draw it into a tiny canvas that CSS stretches. */
+const GLOW_PX = 128;                 // canvas size; the glow is so soft that more isn't visible
+const GLOW_FADE = [[0, 1], [0.42, 0.55], [0.72, 0]];   // [distance from centre, strength], 1 = the blob's corner
+
+function glowStrength(at) {
+    for (let i = 1; i < GLOW_FADE.length; i++) {
+        const [a, from] = GLOW_FADE[i - 1], [b, to] = GLOW_FADE[i];
+        if (at <= b) return from + (to - from) * (at - a) / (b - a);
+    }
+    return 0;
+}
+
+// Strength of the blurred blob at `r` px from its centre: the average of everything around that point.
+function blurredStrength(r, radius, blur) {
+    const STEPS = 26, TURNS = 20, reach = blur * 3;
+    let sum = 0, all = 0;
+    for (let i = 0; i < STEPS; i++) {
+        const d = (i + 0.5) / STEPS * reach, weight = d * Math.exp(-d * d / (2 * blur * blur));
+        for (let k = 0; k < TURNS; k++) {
+            const from = Math.hypot(r + d * Math.cos((k + 0.5) / TURNS * Math.PI), d * Math.sin((k + 0.5) / TURNS * Math.PI));
+            sum += from < radius ? weight * glowStrength(from / (radius * Math.SQRT2)) : 0;
+            all += weight;
+        }
+    }
+    return sum / all;
+}
+
+const glowFades = new Map();         // sections share the same three blob sizes, so each is worked out once
+
+function paintGlow() {
+    glowFades.clear();
+    mediaStack.querySelectorAll('.glow-blob').forEach((blob) => {
+        const size = blob.offsetWidth, blur = parseFloat(getComputedStyle(blob).getPropertyValue('--glow-blur')) || 70;
+        const canvas = blob.firstElementChild, full = size + blur * 6;
+        canvas.style.width = canvas.style.height = `${full}px`;
+        if (!glowFades.has(size)) glowFades.set(size, Array.from({ length: 33 }, (_, i) => blurredStrength(i / 32 * full / 2, size / 2, blur)));
+        canvas.width = canvas.height = GLOW_PX;
+        const ctx = canvas.getContext('2d'), half = GLOW_PX / 2, fade = ctx.createRadialGradient(half, half, 0, half, half, half);
+        glowFades.get(size).forEach((a, i) => fade.addColorStop(i / 32, `rgba(0, 0, 0, ${i === 32 ? 0 : a.toFixed(4)})`));
+        ctx.fillStyle = fade;
+        ctx.fillRect(0, 0, GLOW_PX, GLOW_PX);
+        ctx.globalCompositeOperation = 'source-in';   // keep the fade, swap black for the blob's colour
+        ctx.fillStyle = blob.dataset.colour;
+        ctx.fillRect(0, 0, GLOW_PX, GLOW_PX);
+    });
+}
+
 /* ── Slideshows ───────────────────────────────────────────────────────── */
 const slideshows = new Map();
 
@@ -280,6 +333,29 @@ function stopSlideshow(layer) {
 
 /* ── Layer playback ───────────────────────────────────────────────────── */
 const parkTimers = new Map();
+const dwellTimers = new Map();
+
+// Posters wait until the page itself is up (see boot), or until their row is reached.
+function loadPoster(layer) {
+    const poster = layer.querySelector('.media-layer__poster-img');
+    if (!poster) return;
+    const src = wantedPoster(poster);
+    if (poster.getAttribute('src') !== src) poster.src = src;
+}
+
+function startVideo(layer, video) {
+    dwellTimers.delete(layer);
+    const src = wantedClip(video);                // landscape or phone cut
+    if (video.dataset.activeSrc !== src) {        // first activation, or the variant flipped
+        video.src = src;
+        video.dataset.activeSrc = src;
+        video.preload = 'auto';
+        video.load();
+    }
+    // Reduced motion: keep the poster still instead of looping footage (WCAG 2.2.2).
+    if (reducedMotion || (LIGHT.matches && mode === 'about')) return;
+    video.play().catch(() => {});                 // muted autoplay; a rejection just leaves the poster
+}
 
 function playLayer(layer) {
     clearTimeout(parkTimers.get(layer));
@@ -289,21 +365,17 @@ function playLayer(layer) {
 
     const video = layer.querySelector('.media-layer__video');
     if (!video) return;
-    const src = wantedClip(video);                // landscape or phone cut
-    if (video.dataset.activeSrc !== src) {        // first activation, or the variant flipped
-        video.src = src;
-        video.dataset.activeSrc = src;
-        video.preload = 'auto';
-        video.load();
-    }
-    // Reduced motion: keep the poster still instead of looping footage (WCAG 2.2.2).
-    if (reducedMotion) return;
-    video.play().catch(() => {});                 // muted autoplay; a rejection just leaves the poster
+    loadPoster(layer);
+    clearTimeout(dwellTimers.get(layer));
+    if (video.dataset.activeSrc) startVideo(layer, video);
+    else dwellTimers.set(layer, setTimeout(startVideo, VIDEO_DWELL_MS, layer, video));
 }
 
 function pauseLayer(layer) {
     clearTimeout(parkTimers.get(layer));
     parkTimers.delete(layer);
+    clearTimeout(dwellTimers.get(layer));
+    dwellTimers.delete(layer);
     stopSlideshow(layer);
     layer.classList.remove('is-glowing');   // pauses the blob drift when hidden
 
@@ -314,6 +386,8 @@ function pauseLayer(layer) {
 // Outgoing layer keeps moving while it fades; at most one layer is ever parked.
 function parkLayer(layer) {
     parkTimers.forEach((_, other) => pauseLayer(other));
+    clearTimeout(dwellTimers.get(layer));
+    dwellTimers.delete(layer);
     parkTimers.set(layer, setTimeout(() => pauseLayer(layer), LAYER_FADE_OUT_MS));
 }
 
@@ -471,6 +545,7 @@ function setMode(next) {
     mode = next;
     body.classList.toggle('is-detail', mode === 'detail');
     body.classList.toggle('is-about',  mode === 'about');
+    if (LIGHT.matches) holdVideo(mode === 'about');
     syncInert();
 }
 
@@ -505,8 +580,61 @@ function openDetail(work, item) {
     if (keyboardMode) closeBtn.focus({ preventScroll: true });
 }
 
+/* Phones: blurring the moving background behind About on every frame is too heavy. Take one small
+   blurred picture of it instead, and hold the video while it is covered. Glows are soft already. */
+const aboutStill = document.getElementById('about-still');
+const STILL_W = 40;                  // px wide; smaller = blurrier
+
+function paintAboutStill() {
+    const layer = layerByWork.get(activeWork), video = layer.querySelector('.media-layer__video'), poster = layer.querySelector('.media-layer__poster-img');
+    aboutStill.width = STILL_W;
+    aboutStill.height = Math.round(STILL_W * window.innerHeight / window.innerWidth);
+    const { width: w, height: h } = aboutStill, ctx = aboutStill.getContext('2d'), scale = w / window.innerWidth;
+    const base = ctx.createRadialGradient(w / 2, h * 0.42, 0, w / 2, h * 0.42, Math.hypot(w / 2, h * 0.58));   // same as .media-stack
+    [[0, '#0a1f38'], [0.58, '#040b15'], [1, '#02050a']].forEach(([at, colour]) => base.addColorStop(at, colour));
+    ctx.fillStyle = base;
+    ctx.fillRect(0, 0, w, h);
+    ctx.imageSmoothingQuality = 'high';
+    if (video) {
+        const pic = video.readyState > 1 ? video : poster, pw = pic.videoWidth || pic.naturalWidth, ph = pic.videoHeight || pic.naturalHeight;
+        if (pw) {
+            const tiny = document.createElement('canvas'), fit = Math.max(w / pw, h / ph);
+            tiny.width = Math.ceil(w / 5); tiny.height = Math.ceil(h / 5);   // shrinking and stretching blurs on every browser
+            const small = tiny.getContext('2d');
+            small.imageSmoothingQuality = 'high';
+            small.drawImage(pic, (w - pw * fit) / 10, (h - ph * fit) / 10, pw * fit / 5, ph * fit / 5);
+            ctx.globalAlpha = 0.24;  // how bright the clip shows behind About
+            if ('filter' in ctx) ctx.filter = 'blur(4px)';
+            ctx.drawImage(tiny, -w * 0.1, -h * 0.1, w * 1.2, h * 1.2);
+            ctx.filter = 'none';
+        }
+    } else {
+        layer.querySelectorAll('.glow-blob').forEach((blob) => {
+            const r = blob.firstElementChild.getBoundingClientRect();
+            ctx.globalAlpha = 0.35 * getComputedStyle(blob).opacity;   // 0.35 = .is-about .media-layer__frame
+            ctx.drawImage(blob.firstElementChild, r.left * scale, r.top * scale, r.width * scale, r.height * scale);
+        });
+    }
+    ctx.globalAlpha = 1;
+    if ('filter' in ctx) {           // richer colours, like the glass on desktop
+        ctx.filter = 'saturate(1.5)';
+        ctx.drawImage(aboutStill, 0, 0);
+        ctx.filter = 'none';
+    }
+    ctx.fillStyle = 'rgba(4, 9, 17, 0.38)';      // same tint as .about-glass
+    ctx.fillRect(0, 0, w, h);
+}
+
+function holdVideo(hold) {
+    const video = layerByWork.get(activeWork).querySelector('.media-layer__video');
+    if (!video?.dataset.activeSrc || reducedMotion) return;
+    if (hold) video.pause();
+    else if (video.paused) video.play().catch(() => {});
+}
+
 function openAbout() {
     cancelPendingClose();
+    if (LIGHT.matches && mode !== 'about') paintAboutStill();
     setMode('about');
     replayReveal(aboutSection);
     if (keyboardMode) document.getElementById('about-lede').focus({ preventScroll: true });
@@ -742,8 +870,7 @@ list.addEventListener('click', (e) => {
 /* ── Swap clip when the device rotates or crosses the portrait breakpoint ── */
 function refreshClipVariant() {
     layers.forEach((layer) => {
-        const poster = layer.querySelector('.media-layer__poster-img');
-        if (poster) poster.src = wantedPoster(poster);
+        loadPoster(layer);
 
         const video = layer.querySelector('.media-layer__video');
         if (!video || !video.dataset.activeSrc) return;   // not loaded yet: playLayer handles it
@@ -762,17 +889,24 @@ if (PORTRAIT_CLIP.addEventListener) PORTRAIT_CLIP.addEventListener('change', ref
 else PORTRAIT_CLIP.addListener(refreshClipVariant);   // Safari < 14
 
 /* ── Boot ─────────────────────────────────────────────────────────────── */
+paintGlow();
 setActiveWork(items[0].dataset.work);
 setActiveItem(items[0]);
 syncInert();
 
 let lastWidth = window.innerWidth;
+let glowTimer = null;
 
 window.addEventListener('resize', () => {
     const widthChanged = window.innerWidth !== lastWidth;
     lastWidth = window.innerWidth;
     if (!booted) return;
     measureItems();
+    clearTimeout(glowTimer);
+    glowTimer = setTimeout(() => {               // blob sizes follow the window
+        const blob = mediaStack.querySelector('.glow-blob');
+        if (blob && !glowFades.has(blob.offsetWidth)) paintGlow();
+    }, 200);
     // Mobile URL-bar show/hide changes height only; don't yank the list then.
     if (!canHover && !widthChanged) return;
     centerItem(scrollActiveItem);
@@ -794,6 +928,7 @@ function boot() {
     attachHoverListeners();
     // Two frames so the initial (hidden) styles are committed before transitions start.
     requestAnimationFrame(() => requestAnimationFrame(() => body.classList.add('is-loaded')));
+    setTimeout(() => layers.forEach(loadPoster), 1500);   // the other rows' stills, once the intro is under way
 }
 
 if (document.fonts && document.fonts.ready) {
