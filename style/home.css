@@ -166,6 +166,11 @@ body {
 
 .media-layer__frame--playing .media-layer__poster-img { opacity: 0; }
 
+/* Lockhart: wide windows trim the clip top and bottom. Trim only the bottom, so the glass bar at the top stays in view.
+   Second value: 0% = top of the clip, 50% = centre, 100% = bottom. */
+.media-layer[data-work="la-noire"] .media-layer__video,
+.media-layer[data-work="la-noire"] .media-layer__poster-img { object-position: 50% 0%; }
+
 /* Footage needs more light than a flat glow, plus a soft scrim so the big list
    type stays readable over busy frames. */
 .media-layer__frame--video { opacity: 0.62; }
@@ -178,6 +183,8 @@ body {
 @media (max-width: 820px) and (orientation: portrait) {
     .is-detail .media-layer--bright .media-layer__frame--video { opacity: 0.2; }
     .is-detail .media-layer[data-work="la-noire"] .media-layer__frame--video { opacity: 0.35; }
+    .media-layer[data-work="la-noire"] .media-layer__video,
+    .media-layer[data-work="la-noire"] .media-layer__poster-img { object-position: 50% 50%; }   /* the phone clip stays centred */
 }
 
 .media-layer__frame--video::after {
